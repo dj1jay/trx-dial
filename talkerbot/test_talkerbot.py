@@ -4,6 +4,7 @@ import configparser
 import json
 import os
 import tempfile
+import time
 import unittest
 
 import talkerbot as tb
@@ -295,23 +296,25 @@ class FakeTelegram:
 
 
 class SenderTest(unittest.TestCase):
+    def run_sender(self, tg, jobs, **kw):
+        s = tb.Sender(tg, group_interval=kw.pop("group_interval", 0), private_interval=0, **kw)
+        for j in jobs:
+            s.put(j)
+        s.stop()
+        s.run()
+        return s
+
     def test_merge_and_order(self):
         tg = FakeTelegram()
-        s = tb.Sender(tg)
-        tb_min = tb.TELEGRAM_MIN_INTERVAL
-        tb.TELEGRAM_MIN_INTERVAL = 0
-        try:
-            s.put(tb.Job("send", "1", "a"))
-            s.put(tb.Job("send", "1", "b"))
-            s.put(tb.Job("send", "2", "c"))
-            s.put(tb.Job("send", "1", "d"))
-            ref = {}
-            s.put(tb.Job("send", "1", "e", ref, mergeable=False))
-            s.put(tb.Job("edit", "1", "e2", ref))
-            s.stop()
-            s.run()
-        finally:
-            tb.TELEGRAM_MIN_INTERVAL = tb_min
+        ref = {}
+        self.run_sender(tg, [
+            tb.Job("send", "1", "a"),
+            tb.Job("send", "1", "b"),
+            tb.Job("send", "2", "c"),
+            tb.Job("send", "1", "d"),
+            tb.Job("send", "1", "e", ref, mergeable=False),
+            tb.Job("edit", "1", "e2", ref),
+        ])
         self.assertEqual(tg.calls, [
             ("send", "1", "a\nb\nd"),
             ("send", "2", "c"),
@@ -319,12 +322,45 @@ class SenderTest(unittest.TestCase):
             ("edit", "1", 3, "e2"),
         ])
 
-    def test_retry_on_429(self):
+    def test_group_pacing_bundles_lines(self):
+        """Gruppe: in 0,3 s Abstand kommen 6 Zeilen; bei 0,5 s Intervall
+        gehen sie in wenigen Nachrichten raus, keine geht verloren."""
         tg = FakeTelegram()
-        tg.fail_once["send"] = True
-        s = tb.Sender(tg)
-        s._execute(tb.Job("send", "1", "x"))
-        self.assertEqual([c[0] for c in tg.calls], ["send", "send"])
+        s = tb.Sender(tg, group_interval=0.5, private_interval=0)
+        s.start()
+        for i in range(6):
+            s.put(tb.Job("send", "-100", f"z{i}"))
+            time.sleep(0.1)
+        s.stop()
+        s.join(timeout=5)
+        sent = [c for c in tg.calls if c[1] == "-100"]
+        self.assertLessEqual(len(sent), 3, sent)
+        self.assertEqual("\n".join(c[2] for c in sent).split("\n"), [f"z{i}" for i in range(6)])
+
+    def test_429_pauses_only_that_chat_and_keeps_lines(self):
+        tg = FakeTelegram()
+        tg.fail_once["send"] = True                  # erste Sendung: 429, retry_after 0 -> 1 s Pause
+        t0 = time.monotonic()
+        self.run_sender(tg, [tb.Job("send", "-100", "a"), tb.Job("send", "-100", "b"), tb.Job("send", "7", "c")])
+        self.assertGreaterEqual(time.monotonic() - t0, 1.0)
+        self.assertEqual(tg.calls, [("send", "-100", "a\nb"), ("send", "7", "c"), ("send", "-100", "a\nb")])
+
+    def test_transient_error_gives_up_after_four(self):
+        tg = FakeTelegram()
+        def send(chat_id, text):
+            tg.calls.append(("send", chat_id, text))
+            raise tb.TelegramError("kaputt", 500)
+        tg.send = send
+        s = tb.Sender(tg, group_interval=0, private_interval=0)
+        job = tb.Job("send", "1", "x")
+        pauses = [s._execute(job) for _ in range(4)]
+        self.assertEqual(pauses, [2.0, 4.0, 6.0, None])
+        self.assertEqual(len(tg.calls), 4)
+
+    def test_interval_by_chat_type(self):
+        s = tb.Sender(FakeTelegram(), group_interval=3, private_interval=1.1)
+        self.assertEqual(s.interval("-1002114805218"), 3)
+        self.assertEqual(s.interval("4592315"), 1.1)
 
 
 class ChatListTest(unittest.TestCase):

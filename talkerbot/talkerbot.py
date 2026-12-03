@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Dict, List, Optional
@@ -39,7 +40,8 @@ log = logging.getLogger("talkerbot")
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 TELEGRAM_MAX_TEXT = 4000          # harte Grenze sind 4096 Zeichen
-TELEGRAM_MIN_INTERVAL = 1.1       # s zwischen zwei Nachrichten an denselben Chat
+TELEGRAM_PRIVATE_INTERVAL = 1.1   # s zwischen zwei Nachrichten an denselben Privat-Chat (Limit: 1/s)
+TELEGRAM_GROUP_INTERVAL = 3.0     # s zwischen zwei Nachrichten an dieselbe Gruppe (Limit: 20/min)
 
 DEFAULTS = {
     "mqtt": {
@@ -58,6 +60,7 @@ DEFAULTS = {
         "chats_file": "/var/lib/talkerbot/chats.json",
         "commands": "yes",
         "parse_mode": "",
+        "group_interval": "3",
     },
     "filter": {
         "tgs": "",
@@ -318,13 +321,13 @@ class Telegram:
         self.parse_mode = parse_mode
         self.timeout = timeout
 
-    def call(self, method: str, **params) -> dict:
+    def call(self, method: str, _timeout: Optional[float] = None, **params) -> dict:
         url = TELEGRAM_API.format(token=self.token, method=method)
         data = urllib.parse.urlencode(
             {k: v for k, v in params.items() if v is not None and v != ""}).encode()
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "talkerbot"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with urllib.request.urlopen(req, timeout=_timeout or self.timeout) as r:
                 body = json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             try:
@@ -353,7 +356,8 @@ class Telegram:
         self.call("deleteMessage", chat_id=chat_id, message_id=message_id)
 
     def get_updates(self, offset: int, timeout: int = 30) -> list:
-        return self.call("getUpdates", offset=offset, timeout=timeout,
+        # Long-Polling: die HTTP-Frist muss länger sein als Telegrams Wartezeit
+        return self.call("getUpdates", _timeout=timeout + 15, offset=offset, timeout=timeout,
                          allowed_updates='["message","my_chat_member"]') or []
 
 
@@ -429,19 +433,30 @@ class Job:
     text: str = ""
     ref: Optional[dict] = None     # ref["message_id"] wird beim Senden gesetzt / beim Editieren gelesen
     mergeable: bool = True
+    attempts: int = 0
 
 
 class Sender(threading.Thread):
-    """Sendet Telegram-Aufträge nacheinander, hält Telegrams Limits ein
-    (ca. 1 Nachricht/s pro Chat) und fasst bei Rückstau mehrere Zeilen
-    an denselben Chat zu einer Nachricht zusammen."""
+    """Sendet Telegram-Aufträge je Chat in Reihenfolge und hält Telegrams
+    Limits ein: höchstens eine Nachricht pro Sekunde an einen Privat-Chat
+    und etwa 20 pro Minute an eine Gruppe (group_interval). Alles, was in
+    der Wartezeit für denselben Chat anfällt, geht als Zeilen in EINER
+    Nachricht raus. Antwortet Telegram mit 429, wird nur dieser Chat für die
+    genannte Zeit angehalten, die Zeilen bleiben erhalten."""
 
-    def __init__(self, tg: Telegram, on_unreachable: Optional[Callable[[str], None]] = None):
+    _WAKE = object()
+
+    def __init__(self, tg: Telegram, on_unreachable: Optional[Callable[[str], None]] = None,
+                 group_interval: float = TELEGRAM_GROUP_INTERVAL,
+                 private_interval: float = TELEGRAM_PRIVATE_INTERVAL):
         super().__init__(name="telegram-sender", daemon=True)
         self.tg = tg
         self.on_unreachable = on_unreachable
+        self.group_interval = group_interval
+        self.private_interval = private_interval
         self.q: "queue.Queue[Optional[Job]]" = queue.Queue()
-        self._last_sent: Dict[str, float] = {}
+        self._chats: Dict[str, deque] = {}            # chat_id -> Aufträge in Reihenfolge
+        self._not_before: Dict[str, float] = {}       # chat_id -> monotonic
 
     def put(self, job: Job) -> None:
         self.q.put(job)
@@ -449,77 +464,103 @@ class Sender(threading.Thread):
     def stop(self) -> None:
         self.q.put(None)
 
+    def interval(self, chat_id: str) -> float:
+        return self.group_interval if str(chat_id).startswith("-") else self.private_interval
+
+    # ---- Schleife ----
     def run(self) -> None:
+        stopping = False
         while True:
-            job = self.q.get()
-            if job is None:
-                return
-            if job.kind == "send" and job.mergeable:
-                job = self._merge(job)
-            self._throttle(job.chat_id)
-            self._execute(job)
-
-    def _merge(self, first: Job) -> Job:
-        texts, rest, stopping = [first.text], [], False
-        while True:
-            try:
-                nxt = self.q.get_nowait()
-            except queue.Empty:
-                break
-            if nxt is None:
-                stopping = True
-                break
-            if (nxt.kind == "send" and nxt.mergeable and nxt.chat_id == first.chat_id
-                    and sum(len(t) + 1 for t in texts) + len(nxt.text) < TELEGRAM_MAX_TEXT):
-                texts.append(nxt.text)
-            else:
-                rest.append(nxt)
-        for j in rest:
-            self.q.put(j)
-        if stopping:
-            self.q.put(None)
-        return Job("send", first.chat_id, "\n".join(texts))
-
-    def _throttle(self, chat_id: str) -> None:
-        wait = self._last_sent.get(chat_id, 0) + TELEGRAM_MIN_INTERVAL - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-
-    def _execute(self, job: Job) -> None:
-        for attempt in range(4):
-            try:
-                if job.kind == "send":
-                    mid = self.tg.send(job.chat_id, job.text)
-                    if job.ref is not None:
-                        job.ref["message_id"] = mid
-                elif job.kind == "edit":
-                    mid = (job.ref or {}).get("message_id")
-                    if mid:
-                        self.tg.edit(job.chat_id, mid, job.text)
-                elif job.kind == "delete":
-                    mid = (job.ref or {}).get("message_id")
-                    if mid:
-                        self.tg.delete(job.chat_id, mid)
-                self._last_sent[job.chat_id] = time.monotonic()
-                return
-            except TelegramError as e:
-                if e.code == 429 or e.retry_after:
-                    pause = max(1, e.retry_after)
-                    log.warning("Telegram bremst (%s): warte %ds", job.chat_id, pause)
-                    time.sleep(pause)
-                    continue
-                if e.code in (400, 403):
-                    # falsche chat_id, Bot aus der Gruppe geworfen, Text unverändert, ...
-                    log.error("Telegram %s an %s: %s", job.kind, job.chat_id, e)
-                    desc = str(e).lower()
-                    if job.kind == "send" and self.on_unreachable and (
-                            e.code == 403 or "chat not found" in desc or "group chat was upgraded" in desc):
-                        self.on_unreachable(job.chat_id)
+            if not stopping:
+                stopping = self._drain(self._next_due())
+            now = time.monotonic()
+            for chat_id, dq in list(self._chats.items()):
+                if dq and self._not_before.get(chat_id, 0) <= now:
+                    self._send_next(chat_id, dq)
+            if stopping:
+                if not any(self._chats.values()):
                     return
-                log.warning("Telegram %s an %s fehlgeschlagen (%s), Versuch %d",
-                            job.kind, job.chat_id, e, attempt + 1)
-                time.sleep(2 * (attempt + 1))
-        log.error("Telegram %s an %s aufgegeben", job.kind, job.chat_id)
+                nxt = self._next_due()
+                if nxt is not None:
+                    time.sleep(max(0.0, nxt - time.monotonic()))
+
+    def _next_due(self) -> Optional[float]:
+        due = [self._not_before.get(c, 0) for c, dq in self._chats.items() if dq]
+        return min(due) if due else None
+
+    def _drain(self, until: Optional[float]) -> bool:
+        """Neue Aufträge aus der Queue holen; blockiert bis zum nächsten
+        fälligen Chat. Liefert True, wenn das Stop-Signal kam."""
+        timeout = None if until is None else max(0.0, until - time.monotonic())
+        try:
+            job = self.q.get(timeout=timeout)
+        except queue.Empty:
+            return False
+        stopping = False
+        while True:
+            if job is None:
+                stopping = True
+            else:
+                self._chats.setdefault(job.chat_id, deque()).append(job)
+            try:
+                job = self.q.get_nowait()
+            except queue.Empty:
+                return stopping
+
+    def _send_next(self, chat_id: str, dq: deque) -> None:
+        job = dq.popleft()
+        if job.kind == "send" and job.mergeable:
+            texts = [job.text]
+            while dq and dq[0].kind == "send" and dq[0].mergeable and \
+                    sum(len(t) + 1 for t in texts) + len(dq[0].text) < TELEGRAM_MAX_TEXT:
+                texts.append(dq.popleft().text)
+            if len(texts) > 1:
+                job = Job("send", chat_id, "\n".join(texts), attempts=job.attempts)
+        pause = self._execute(job)
+        if pause is None:                                   # erledigt oder endgültig verworfen
+            self._not_before[chat_id] = time.monotonic() + self.interval(chat_id)
+        else:                                               # später noch einmal, vorne einreihen
+            dq.appendleft(job)
+            self._not_before[chat_id] = time.monotonic() + pause
+
+    # ---- ein Auftrag ----
+    def _execute(self, job: Job) -> Optional[float]:
+        """Führt einen Auftrag aus. Liefert None, wenn er erledigt (oder
+        endgültig verworfen) ist, sonst die Pause in Sekunden vor dem nächsten Versuch."""
+        job.attempts += 1
+        try:
+            if job.kind == "send":
+                mid = self.tg.send(job.chat_id, job.text)
+                if job.ref is not None:
+                    job.ref["message_id"] = mid
+            elif job.kind == "edit":
+                mid = (job.ref or {}).get("message_id")
+                if mid:
+                    self.tg.edit(job.chat_id, mid, job.text)
+            elif job.kind == "delete":
+                mid = (job.ref or {}).get("message_id")
+                if mid:
+                    self.tg.delete(job.chat_id, mid)
+            return None
+        except TelegramError as e:
+            if e.code == 429 or e.retry_after:
+                pause = max(1, e.retry_after)
+                log.warning("Telegram bremst (%s): warte %ds, Zeilen werden gesammelt", job.chat_id, pause)
+                return pause
+            if e.code in (400, 403):
+                # falsche chat_id, Bot aus der Gruppe geworfen, Text unverändert, ...
+                log.error("Telegram %s an %s: %s", job.kind, job.chat_id, e)
+                desc = str(e).lower()
+                if job.kind == "send" and self.on_unreachable and (
+                        e.code == 403 or "chat not found" in desc or "group chat was upgraded" in desc):
+                    self.on_unreachable(job.chat_id)
+                return None
+            if job.attempts >= 4:
+                log.error("Telegram %s an %s aufgegeben: %s", job.kind, job.chat_id, e)
+                return None
+            log.warning("Telegram %s an %s fehlgeschlagen (%s), Versuch %d",
+                        job.kind, job.chat_id, e, job.attempts)
+            return 2.0 * job.attempts
 
 
 # ======================= Bot-Logik =======================
@@ -860,7 +901,7 @@ def main(argv: List[str]) -> int:
         log.error("Kein Telegram-Token: [telegram] token=... oder Umgebungsvariable TALKERBOT_TOKEN")
         return 2
     tg = Telegram(cfg.get("telegram", "token"), cfg.get("telegram", "parse_mode"))
-    sender = Sender(tg)
+    sender = Sender(tg, group_interval=cfg.getfloat("telegram", "group_interval"))
     tgnames = TgNames(cfg.get("format", "tgnames"), cfg.getint("format", "tgnames_refresh"),
                       cfg.get("format", "tgnames_cache"), cfg.getint("format", "tgnames_retry"))
     bot = TalkerBot(cfg, sender, tgnames)

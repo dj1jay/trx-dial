@@ -49,9 +49,27 @@ nimmt die zuletzt geladene Liste aus `tgnames_cache` und versucht es nach
 Filter: `tgs` und `calls` als Kommaliste, exakt (`26298`), Präfix (`262*`),
 Bereich (`2620-2629`) oder Wildcard (`DJ1JAY*`). Leer = alles.
 
-Telegram-Limits werden eingehalten (ca. eine Nachricht pro Sekunde und Chat).
-Bei Rückstau fasst der Bot mehrere Zeilen an denselben Chat zu einer Nachricht
-zusammen, bei `429 Too Many Requests` wartet er die von Telegram genannte Zeit.
+## Telegram-Limits
+
+Telegram erlaubt etwa eine Nachricht pro Sekunde an einen Privat-Chat und 20
+pro Minute an eine Gruppe. Das ganze FM-Funknetz liefert bei Betrieb mehr
+Starts und Stops als das. Der Bot schickt deshalb an eine Gruppe höchstens
+alle `group_interval` Sekunden (Standard 3) eine Nachricht und fasst alles,
+was dazwischen anfällt, als Zeilen in einer Nachricht zusammen:
+
+```
+10:24:47 DO2DOM-C4 spricht TG26486 (Rheinland-Pfalz)
+10:24:49 DK4XI-APP spricht TG313
+10:24:51 DO1OTD-AP2 Talk end
+```
+
+Bremst Telegram trotzdem (`429`), wird nur dieser Chat für die genannte Zeit
+angehalten, die Zeilen bleiben erhalten und kommen gebündelt nach. Es geht
+nichts verloren, nur die Latenz steigt.
+
+Für eine Gruppe, die nur eine Region interessiert, ist ein TG-Filter der
+bessere Weg, z. B. `tgs = 26298, 2629*` unter `[filter]`. Dann bleibt es bei
+einer Zeile pro Ereignis.
 
 ## Wohin gemeldet wird
 

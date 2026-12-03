@@ -35,6 +35,10 @@ chats_file = /var/lib/talkerbot/chats.json
 commands = yes
 # Leer, HTML oder MarkdownV2 (dann müssen die Vorlagen entsprechend escapen)
 parse_mode =
+# Mindestabstand in Sekunden zwischen zwei Nachrichten an dieselbe Gruppe.
+# Telegram erlaubt etwa 20 pro Minute, also 3. Was in der Wartezeit anfällt,
+# geht als mehrere Zeilen in einer Nachricht raus.
+group_interval = 3
 
 [filter]
 # Leer = alle. Beispiele: 26298, 262*, 2620-2629
