@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Tests für talkerbot: python3 -m unittest test_talkerbot -v"""
+import configparser
+import unittest
+
+import talkerbot as tb
+
+
+def make_cfg(**overrides):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(tb.DEFAULTS)
+    cfg.set("telegram", "chat_ids", "-100123, 42")
+    cfg.set("format", "tgnames", "")
+    for key, val in overrides.items():
+        section, option = key.split("__")
+        cfg.set(section, option, val)
+    return cfg
+
+
+class FakeSender:
+    def __init__(self):
+        self.jobs = []
+
+    def put(self, job):
+        self.jobs.append(job)
+        if job.kind == "send" and job.ref is not None:
+            job.ref["message_id"] = len(self.jobs)
+
+
+class FakeNames:
+    source = "x"
+
+    def __init__(self, names):
+        self.names = names
+
+    def get(self, tg):
+        return self.names.get(str(tg), "")
+
+
+class Clock:
+    def __init__(self, t=1_700_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def make_bot(clock=None, names=None, **overrides):
+    sender = FakeSender()
+    clock = clock or Clock()
+    bot = tb.TalkerBot(make_cfg(**overrides), sender, FakeNames(names or {}), clock=clock)
+    return bot, sender, clock
+
+
+class ParseEventTest(unittest.TestCase):
+    def test_dashboard_format(self):
+        ev = tb.parse_event("/server/statethr/1",
+                            '{"time":"18:09:43","talk":"start","call":"DK0GH-HS","tg":"37574"}')
+        self.assertEqual((ev.call, ev.tg, ev.active), ("DK0GH-HS", "37574", True))
+        ev = tb.parse_event("t", '{"talk":"stop","call":"DK0GH-HS","tg":"37574"}')
+        self.assertFalse(ev.active)
+
+    def test_jayreflector_format(self):
+        ev = tb.parse_event("svxreflector/trunk/nc1/talker",
+                            '{"tg":26298,"callsign":"DJ1JAY-P50","active":true,"timestamp":1}')
+        self.assertEqual((ev.call, ev.tg, ev.active), ("DJ1JAY-P50", "26298", True))
+        ev = tb.parse_event("t", '{"tg":26298,"callsign":"DJ1JAY-P50","active":false,"timestamp":1}')
+        self.assertFalse(ev.active)
+
+    def test_svx2mqtt_format(self):
+        ev = tb.parse_event("svxlink/talker",
+                            '{"time":"1","talker":"1","TG":"26298","Call":"DJ1JAY-P50","tx":"0","rx":"1"}')
+        self.assertEqual((ev.call, ev.tg, ev.active), ("DJ1JAY-P50", "26298", True))
+        self.assertIsNone(tb.parse_event("t", '{"talker":"0","TG":"N0TG","Call":"N0Call"}'))
+
+    def test_garbage(self):
+        self.assertIsNone(tb.parse_event("t", "42"))
+        self.assertIsNone(tb.parse_event("t", "not json"))
+        self.assertIsNone(tb.parse_event("t", '{"foo":"bar"}'))
+        self.assertIsNone(tb.parse_event("t", '{"talk":"start","call":"","tg":"1"}'))
+        self.assertIsNone(tb.parse_event("t", '{"talk":"pause","call":"X","tg":"1"}'))
+
+
+class MatcherTest(unittest.TestCase):
+    def test_empty_matches_all(self):
+        self.assertTrue(tb.Matcher("").matches("anything"))
+
+    def test_tgs(self):
+        m = tb.Matcher("26298, 262*, 2620-2629")
+        for tg in ("26298", "26200", "2625"):
+            self.assertTrue(m.matches(tg), tg)
+        for tg in ("1", "2630", "37574"):
+            self.assertFalse(m.matches(tg), tg)
+
+    def test_calls(self):
+        m = tb.Matcher("dj1jay*, DB0?")
+        self.assertTrue(m.matches("DJ1JAY-P50"))
+        self.assertTrue(m.matches("DB0X"))
+        self.assertFalse(m.matches("DB0ASE"))
+        self.assertFalse(m.matches("DL1ABC"))
+
+
+class TgdbTest(unittest.TestCase):
+    def test_php_array(self):
+        names = tb.parse_tgdb("<?php return array('26298' => 'Thüringen', \"262\" => \"Deutschland\");")
+        self.assertEqual(names, {"26298": "Thüringen", "262": "Deutschland"})
+
+    def test_lines(self):
+        names = tb.parse_tgdb("# kommentar\n26298,Thüringen\n262;Deutschland\n1 Welt weit\n\n")
+        self.assertEqual(names, {"26298": "Thüringen", "262": "Deutschland", "1": "Welt weit"})
+
+
+class DurationTest(unittest.TestCase):
+    def test_format(self):
+        self.assertEqual(tb.fmt_duration(42), "42 s")
+        self.assertEqual(tb.fmt_duration(65), "1:05 min")
+        self.assertEqual(tb.fmt_duration(3661), "1:01:01 h")
+
+
+class BotMessageModeTest(unittest.TestCase):
+    def test_start_and_stop(self):
+        bot, sender, clock = make_bot(names={"26298": "Thüringen"})
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        clock.t += 61
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", False))
+        texts = [(j.chat_id, j.text) for j in sender.jobs]
+        self.assertEqual(len(texts), 4)
+        self.assertEqual(texts[0][0], "-100123")
+        self.assertEqual(texts[1][0], "42")
+        self.assertRegex(texts[0][1], r"^\d\d:\d\d DJ1JAY-P50 spricht TG26298 \(Thüringen\)$")
+        self.assertRegex(texts[2][1], r"^\d\d:\d\d DJ1JAY-P50 Talk end$")
+        self.assertEqual(bot.active, {})
+
+    def test_duplicate_start_and_stop_without_start(self):
+        bot, sender, _ = make_bot()
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        self.assertEqual(len(sender.jobs), 2)
+        bot.on_event(tb.TalkEvent("DL1XYZ", "26298", False))
+        self.assertEqual(len(sender.jobs), 2)
+
+    def test_tg_change_without_stop(self):
+        bot, sender, _ = make_bot()
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "262", True))
+        kinds = [j.text.split(" ", 2)[2] for j in sender.jobs if j.chat_id == "42"]
+        self.assertEqual(kinds, ["spricht TG26298", "Talk end", "spricht TG262"])
+
+    def test_filters(self):
+        bot, sender, _ = make_bot(filter__tgs="26298", filter__calls="DJ1JAY*")
+        bot.on_event(tb.TalkEvent("DL1XYZ", "26298", True))
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "262", True))
+        self.assertEqual(sender.jobs, [])
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        self.assertEqual(len(sender.jobs), 2)
+
+    def test_stale_cleanup(self):
+        bot, sender, clock = make_bot(format__stale_minutes="10")
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        clock.t += 9 * 60
+        bot.tick()
+        self.assertIn("DJ1JAY-P50", bot.active)
+        clock.t += 2 * 60
+        bot.tick()
+        self.assertEqual(bot.active, {})
+        self.assertEqual(len(sender.jobs), 2)      # kein "Talk end" für vergessene Talker
+
+    def test_status_text(self):
+        bot, sender, clock = make_bot(names={"26298": "Thüringen"})
+        self.assertIn("niemand", bot.status_text())
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        bot.on_clients("17")
+        clock.t += 5
+        txt = bot.status_text()
+        self.assertIn("DJ1JAY-P50 TG26298 (Thüringen), 5 s", txt)
+        self.assertIn("Verbundene Clients: 17", txt)
+
+
+class BotEditModeTest(unittest.TestCase):
+    def test_edit_with_duration(self):
+        bot, sender, clock = make_bot(format__stop_mode="edit", filter__min_duration="3")
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        self.assertFalse(sender.jobs[0].mergeable)
+        clock.t += 65
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", False))
+        edits = [j for j in sender.jobs if j.kind == "edit"]
+        self.assertEqual(len(edits), 2)
+        self.assertEqual(edits[0].ref["message_id"], 1)        # von der Start-Nachricht
+        self.assertRegex(edits[0].text, r"DJ1JAY-P50 sprach TG26298, 1:05 min$")
+
+    def test_kerchunk_deleted(self):
+        bot, sender, clock = make_bot(format__stop_mode="edit", filter__min_duration="3")
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        clock.t += 1
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", False))
+        self.assertEqual([j.kind for j in sender.jobs], ["send", "send", "delete", "delete"])
+
+
+class BotSummaryModeTest(unittest.TestCase):
+    def test_summary_only_at_end(self):
+        bot, sender, clock = make_bot(format__stop_mode="summary", filter__min_duration="3")
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        self.assertEqual(sender.jobs, [])
+        clock.t += 2
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", False))
+        self.assertEqual(sender.jobs, [])                       # zu kurz
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        clock.t += 30
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", False))
+        self.assertEqual(len(sender.jobs), 2)
+        self.assertRegex(sender.jobs[0].text, r"sprach TG26298, 30 s$")
+
+    def test_none_mode(self):
+        bot, sender, clock = make_bot(format__stop_mode="none")
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", False))
+        self.assertEqual(len(sender.jobs), 2)
+
+    def test_bad_mode(self):
+        with self.assertRaises(ValueError):
+            make_bot(format__stop_mode="bogus")
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.calls = []
+        self.fail_once = {}
+
+    def send(self, chat_id, text):
+        self.calls.append(("send", chat_id, text))
+        if self.fail_once.pop("send", None):
+            raise tb.TelegramError("Too Many Requests", 429, retry_after=0)
+        return len(self.calls)
+
+    def edit(self, chat_id, message_id, text):
+        self.calls.append(("edit", chat_id, message_id, text))
+
+    def delete(self, chat_id, message_id):
+        self.calls.append(("delete", chat_id, message_id))
+
+
+class SenderTest(unittest.TestCase):
+    def test_merge_and_order(self):
+        tg = FakeTelegram()
+        s = tb.Sender(tg)
+        tb_min = tb.TELEGRAM_MIN_INTERVAL
+        tb.TELEGRAM_MIN_INTERVAL = 0
+        try:
+            s.put(tb.Job("send", "1", "a"))
+            s.put(tb.Job("send", "1", "b"))
+            s.put(tb.Job("send", "2", "c"))
+            s.put(tb.Job("send", "1", "d"))
+            ref = {}
+            s.put(tb.Job("send", "1", "e", ref, mergeable=False))
+            s.put(tb.Job("edit", "1", "e2", ref))
+            s.stop()
+            s.run()
+        finally:
+            tb.TELEGRAM_MIN_INTERVAL = tb_min
+        self.assertEqual(tg.calls, [
+            ("send", "1", "a\nb\nd"),
+            ("send", "2", "c"),
+            ("send", "1", "e"),
+            ("edit", "1", 3, "e2"),
+        ])
+
+    def test_retry_on_429(self):
+        tg = FakeTelegram()
+        tg.fail_once["send"] = True
+        s = tb.Sender(tg)
+        s._execute(tb.Job("send", "1", "x"))
+        self.assertEqual([c[0] for c in tg.calls], ["send", "send"])
+
+
+class CommandsTest(unittest.TestCase):
+    def test_commands(self):
+        bot, sender, _ = make_bot()
+        cmds = tb.Commands(None, bot, sender)
+        cmds.handle({"text": "/id", "chat": {"id": 999}})
+        self.assertIn("Chat-ID: 999", sender.jobs[-1].text)
+        self.assertIn("Trage diese Chat-ID", sender.jobs[-1].text)
+        cmds.handle({"text": "/status@FMFunkNetzHeard_bot", "chat": {"id": 999}})
+        self.assertIn("nicht freigegeben", sender.jobs[-1].text)
+        cmds.handle({"text": "/status", "chat": {"id": 42}})
+        self.assertIn("niemand", sender.jobs[-1].text)
+        n = len(sender.jobs)
+        cmds.handle({"text": "hallo", "chat": {"id": 42}})
+        cmds.handle({"text": "/unbekannt", "chat": {"id": 42}})
+        self.assertEqual(len(sender.jobs), n)
+
+
+if __name__ == "__main__":
+    unittest.main()

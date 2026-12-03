@@ -1,0 +1,97 @@
+# talkerbot – FM-Funknetz Talker-State nach Telegram
+
+Der Bot (Telegram: **Fm-Funknetz-Lastheard**, `@FMFunkNetzHeard_bot`) hört
+denselben MQTT-Topic ab wie die Live-Ansicht von
+[dashboard.fm-funknetz.de](https://dashboard.fm-funknetz.de) und schreibt jede
+Aussendung in einen oder mehrere Telegram-Chats:
+
+```
+07:30 DJ1JAY-P50 spricht TG26298 (Thüringen)
+07:31 DJ1JAY-P50 Talk end
+```
+
+Es wird **keine Logdatei gelesen**. Alles kommt aus dem MQTT-Talker-State, der
+Bot kann also auf jedem Rechner laufen, der den Broker erreicht.
+
+## Was ankommt
+
+Verstanden werden die drei im FM-Funknetz vorkommenden Payload-Formate:
+
+| Quelle | Topic (Beispiel) | Payload |
+|---|---|---|
+| Dashboard / Master | `/server/statethr/1` | `{"time":"18:09:43","talk":"start","call":"DK0GH-HS","tg":"37574"}` |
+| jayReflector (`TRUNK_MQTT_TALKER=1`) | `svxreflector/trunk/<name>/talker` | `{"tg":26298,"callsign":"DJ1JAY-P50","active":true,"timestamp":...}` |
+| svx2mqtt (SvxLink-Node) | `svxlink/talker` | `{"talker":"1","TG":"26298","Call":"DJ1JAY-P50",...}` |
+
+Doppelte Starts (mehrere Quellen) werden ignoriert, ein Stop ohne Start
+ebenfalls. Wechselt ein Rufzeichen die TG ohne Stop, wird die alte Aussendung
+beendet und die neue gemeldet. Bleibt ein Stop aus, wird der Talker nach
+`stale_minutes` still vergessen.
+
+## Meldungsarten (`stop_mode`)
+
+| Modus | Verhalten |
+|---|---|
+| `message` | Zwei Nachrichten: Start und `Talk end` (Standard, wie der alte Bot) |
+| `edit` | Eine Nachricht, die beim Ende um die Dauer ergänzt wird. Kürzer als `min_duration`: Nachricht wird wieder gelöscht (Kerchunk-Filter) |
+| `summary` | Erst beim Ende eine Nachricht mit Dauer; kürzer als `min_duration` entfällt |
+| `none` | Nur die Start-Nachricht |
+
+Die Texte sind Vorlagen mit den Platzhaltern `{time}`, `{start_time}`,
+`{date}`, `{call}`, `{tg}`, `{tgname}`, `{tgname_paren}` (` (Name)` oder leer)
+und `{duration}`. TG-Namen kommen wie im Dashboard von
+`tgdb_proxy.php`, alternativ aus einer lokalen Datei (`123,Name` je Zeile).
+
+Filter: `tgs` und `calls` als Kommaliste, exakt (`26298`), Präfix (`262*`),
+Bereich (`2620-2629`) oder Wildcard (`DJ1JAY*`). Leer = alles.
+
+Telegram-Limits werden eingehalten (ca. eine Nachricht pro Sekunde und Chat).
+Bei Rückstau fasst der Bot mehrere Zeilen an denselben Chat zu einer Nachricht
+zusammen, bei `429 Too Many Requests` wartet er die von Telegram genannte Zeit.
+
+Kommandos im Chat (abschaltbar mit `commands = no`):
+
+| Kommando | Antwort |
+|---|---|
+| `/id` oder `/start` | Chat-ID (für `chat_ids`) |
+| `/status` | Wer gerade spricht, seit wann, und die Zahl der verbundenen Clients |
+| `/hilfe` | Kommandoliste |
+
+## Installation
+
+```sh
+sudo useradd -r -s /usr/sbin/nologin talkerbot
+sudo mkdir -p /opt/talkerbot
+sudo cp talkerbot.py requirements.txt /opt/talkerbot/
+sudo python3 -m venv /opt/talkerbot/venv
+sudo /opt/talkerbot/venv/bin/pip install -r /opt/talkerbot/requirements.txt
+
+sudo cp talkerbot.conf.example /etc/talkerbot.conf      # chat_ids, Filter, Texte
+sudo sh -c 'umask 077; echo TALKERBOT_TOKEN=123456:ABC... > /etc/talkerbot.env'
+
+sudo cp talkerbot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now talkerbot
+journalctl -u talkerbot -f
+```
+
+Den Token vom @BotFather bitte nur in `/etc/talkerbot.env` (Modus 600) ablegen,
+nicht in die Konfigurationsdatei und nicht ins Repository.
+
+Chat-ID herausfinden: Bot in die Gruppe holen (oder privat anschreiben) und
+`/id` senden. Gruppen haben negative IDs (`-100...`). In Gruppen muss der Bot
+die Nachrichten sehen dürfen (Privacy Mode beim BotFather aus, oder Bot als
+Admin), sonst kommen Kommandos nicht an. Das Melden funktioniert davon
+unabhängig.
+
+Zum Ausprobieren ohne systemd:
+
+```sh
+TALKERBOT_TOKEN=123456:ABC... TALKERBOT_LOG=DEBUG python3 talkerbot.py talkerbot.conf
+```
+
+## Tests
+
+```sh
+python3 -m unittest test_talkerbot -v
+```

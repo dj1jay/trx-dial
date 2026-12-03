@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#########################################################################
+###########################D#J##1##J#A#Y#################################
+################     FM-Funknetz Talker -> Telegram      ################
+#######                                                         #########
+#                                                                       #
+#   Hört den MQTT-Talker-State ab (derselbe Topic wie die Live-Ansicht  #
+#   des Dashboards) und schreibt Start/Ende jeder Aussendung in einen   #
+#   oder mehrere Telegram-Chats. Es wird keine Logdatei gelesen.        #
+#                                                                       #
+#       07:30 DJ1JAY-P50 spricht TG26298 (Thüringen)                    #
+#       07:31 DJ1JAY-P50 Talk end                                       #
+#                                                                       #
+#######            FM-Funknetz.de by DJ1JAY / Jens              #########
+#########################################################################
+
+import configparser
+import fnmatch
+import json
+import logging
+import os
+import queue
+import random
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+log = logging.getLogger("talkerbot")
+
+TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
+TELEGRAM_MAX_TEXT = 4000          # harte Grenze sind 4096 Zeichen
+TELEGRAM_MIN_INTERVAL = 1.1       # s zwischen zwei Nachrichten an denselben Chat
+
+DEFAULTS = {
+    "mqtt": {
+        "url": "wss://status.thueringen.link/mqtt",
+        "username": "",
+        "password": "",
+        "topics": "/server/statethr/1",
+        "clients_topic": "/server/state/logins",
+        "client_id": "",
+        "ignore_retained": "yes",
+    },
+    "telegram": {
+        "token": "",
+        "chat_ids": "",
+        "commands": "yes",
+        "parse_mode": "",
+    },
+    "filter": {
+        "tgs": "",
+        "calls": "",
+        "min_duration": "0",
+    },
+    "format": {
+        "timezone": "Europe/Berlin",
+        "time_format": "%H:%M",
+        "stop_mode": "message",
+        "start": "{time} {call} spricht TG{tg}{tgname_paren}",
+        "stop": "{time} {call} Talk end",
+        "summary": "{start_time} {call} sprach TG{tg}{tgname_paren}, {duration}",
+        "tgnames": "https://master1.fm-funknetz.de/dashtt/tgdb_proxy.php",
+        "tgnames_refresh": "3600",
+        "stale_minutes": "10",
+    },
+}
+
+
+# ======================= MQTT-Payload -> Ereignis =======================
+
+@dataclass
+class TalkEvent:
+    call: str
+    tg: str
+    active: bool
+    topic: str = ""
+
+
+def parse_event(topic: str, payload: str) -> Optional[TalkEvent]:
+    """Versteht die drei im FM-Funknetz vorkommenden Talker-Formate.
+
+    Dashboard (/server/statethr/1):
+        {"time":"18:09:43","talk":"start|stop","call":"DK0GH-HS","tg":"37574"}
+    jayReflector (<prefix>/<name>/talker):
+        {"tg":26298,"callsign":"DJ1JAY-P50","active":true,"timestamp":1700000000}
+    svx2mqtt (svxlink/talker):
+        {"time":"...","talker":"1|0","TG":"26298","Call":"DJ1JAY-P50","tx":"0","rx":"1"}
+    """
+    try:
+        d = json.loads(payload)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+
+    if "talk" in d:
+        kind = str(d.get("talk", "")).strip().lower()
+        if kind not in ("start", "stop"):
+            return None
+        call, tg, active = d.get("call"), d.get("tg"), kind == "start"
+    elif "callsign" in d and "active" in d:
+        call, tg, active = d.get("callsign"), d.get("tg"), bool(d.get("active"))
+    elif "talker" in d:
+        call, tg = d.get("Call"), d.get("TG")
+        active = str(d.get("talker", "0")).strip() in ("1", "true", "True")
+    else:
+        return None
+
+    call = str(call or "").strip()
+    tg = str(tg if tg is not None else "").strip()
+    if not call or call.upper() in ("N0CALL", "NOCALL") or tg.upper() == "N0TG":
+        return None
+    return TalkEvent(call=call, tg=tg, active=active, topic=topic)
+
+
+# ======================= Filter =======================
+
+class Matcher:
+    """Kommaliste: exakt (26298), Präfix (262*), Bereich (2620-2629),
+    Wildcards wie bei Dateinamen (DJ1JAY*, DB0?). Leer = alles."""
+
+    def __init__(self, spec: str):
+        self.rules: List[Callable[[str], bool]] = []
+        for raw in (spec or "").split(","):
+            tok = raw.strip()
+            if not tok:
+                continue
+            m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", tok)
+            if m:
+                lo, hi = int(m.group(1)), int(m.group(2))
+                self.rules.append(lambda v, lo=lo, hi=hi: v.isdigit() and lo <= int(v) <= hi)
+            elif "*" in tok or "?" in tok:
+                pat = tok.upper()
+                self.rules.append(lambda v, pat=pat: fnmatch.fnmatchcase(v.upper(), pat))
+            else:
+                self.rules.append(lambda v, t=tok.upper(): v.upper() == t)
+
+    def matches(self, value: str) -> bool:
+        if not self.rules:
+            return True
+        return any(rule(str(value)) for rule in self.rules)
+
+
+# ======================= TG-Namen =======================
+
+def parse_tgdb(text: str) -> Dict[str, str]:
+    """TG-Datenbank wie im Dashboard: PHP-Array ('123' => 'Name') oder
+    Zeilen "123,Name" / "123;Name" / "123<TAB>Name" / "123 Name"."""
+    names: Dict[str, str] = {}
+    for m in re.finditer(r"['\"](\d+)['\"]\s*=>\s*['\"]([^'\"]*)['\"]", text):
+        names[m.group(1)] = m.group(2).strip()
+    if names:
+        return names
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;/":
+            continue
+        parts = re.split(r"\s*[,;\t]\s*", line, maxsplit=1)
+        if len(parts) == 1:
+            mm = re.match(r"^(\d+)\s+(.+)$", line)
+            parts = [mm.group(1), mm.group(2)] if mm else parts
+        if len(parts) == 2 and parts[0].isdigit():
+            names[parts[0]] = parts[1].strip()
+    return names
+
+
+class TgNames:
+    def __init__(self, source: str, refresh: int):
+        self.source = (source or "").strip()
+        self.refresh = max(60, refresh)
+        self._names: Dict[str, str] = {}
+        self._loaded = 0.0
+        self._lock = threading.Lock()
+
+    def get(self, tg: str) -> str:
+        if not self.source:
+            return ""
+        with self._lock:
+            due = time.monotonic() - self._loaded > self.refresh
+        if due:
+            self.load()
+        return self._names.get(str(tg), "")
+
+    def load(self) -> None:
+        with self._lock:
+            self._loaded = time.monotonic()   # auch bei Fehlern nicht hämmern
+        try:
+            if self.source.startswith(("http://", "https://")):
+                req = urllib.request.Request(self.source, headers={"User-Agent": "talkerbot"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    text = r.read().decode("utf-8", errors="replace")
+            else:
+                with open(self.source, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            names = parse_tgdb(text)
+            if names:
+                self._names = names
+                log.info("TG-Namen geladen: %d Einträge", len(names))
+            else:
+                log.warning("TG-Namen: keine Einträge in %s gefunden", self.source)
+        except Exception as e:  # noqa: BLE001
+            log.warning("TG-Namen konnten nicht geladen werden: %s", e)
+
+
+# ======================= Telegram =======================
+
+class TelegramError(Exception):
+    def __init__(self, description: str, code: int = 0, retry_after: int = 0):
+        super().__init__(description)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class Telegram:
+    def __init__(self, token: str, parse_mode: str = "", timeout: int = 20):
+        self.token = token
+        self.parse_mode = parse_mode
+        self.timeout = timeout
+
+    def call(self, method: str, **params) -> dict:
+        url = TELEGRAM_API.format(token=self.token, method=method)
+        data = urllib.parse.urlencode(
+            {k: v for k, v in params.items() if v is not None and v != ""}).encode()
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": "talkerbot"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                body = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.loads(e.read().decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                raise TelegramError(f"HTTP {e.code}", e.code) from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise TelegramError(str(e)) from e
+        if not body.get("ok"):
+            raise TelegramError(
+                body.get("description", "unbekannter Fehler"),
+                int(body.get("error_code", 0)),
+                int((body.get("parameters") or {}).get("retry_after", 0)))
+        return body.get("result")
+
+    def send(self, chat_id, text: str) -> int:
+        res = self.call("sendMessage", chat_id=chat_id, text=text,
+                        parse_mode=self.parse_mode, disable_web_page_preview="true")
+        return int(res["message_id"])
+
+    def edit(self, chat_id, message_id: int, text: str) -> None:
+        self.call("editMessageText", chat_id=chat_id, message_id=message_id,
+                  text=text, parse_mode=self.parse_mode)
+
+    def delete(self, chat_id, message_id: int) -> None:
+        self.call("deleteMessage", chat_id=chat_id, message_id=message_id)
+
+    def get_updates(self, offset: int, timeout: int = 30) -> list:
+        return self.call("getUpdates", offset=offset, timeout=timeout,
+                         allowed_updates='["message"]') or []
+
+
+@dataclass
+class Job:
+    kind: str                      # send | edit | delete
+    chat_id: str
+    text: str = ""
+    ref: Optional[dict] = None     # ref["message_id"] wird beim Senden gesetzt / beim Editieren gelesen
+    mergeable: bool = True
+
+
+class Sender(threading.Thread):
+    """Sendet Telegram-Aufträge nacheinander, hält Telegrams Limits ein
+    (ca. 1 Nachricht/s pro Chat) und fasst bei Rückstau mehrere Zeilen
+    an denselben Chat zu einer Nachricht zusammen."""
+
+    def __init__(self, tg: Telegram):
+        super().__init__(name="telegram-sender", daemon=True)
+        self.tg = tg
+        self.q: "queue.Queue[Optional[Job]]" = queue.Queue()
+        self._last_sent: Dict[str, float] = {}
+
+    def put(self, job: Job) -> None:
+        self.q.put(job)
+
+    def stop(self) -> None:
+        self.q.put(None)
+
+    def run(self) -> None:
+        while True:
+            job = self.q.get()
+            if job is None:
+                return
+            if job.kind == "send" and job.mergeable:
+                job = self._merge(job)
+            self._throttle(job.chat_id)
+            self._execute(job)
+
+    def _merge(self, first: Job) -> Job:
+        texts, rest, stopping = [first.text], [], False
+        while True:
+            try:
+                nxt = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if nxt is None:
+                stopping = True
+                break
+            if (nxt.kind == "send" and nxt.mergeable and nxt.chat_id == first.chat_id
+                    and sum(len(t) + 1 for t in texts) + len(nxt.text) < TELEGRAM_MAX_TEXT):
+                texts.append(nxt.text)
+            else:
+                rest.append(nxt)
+        for j in rest:
+            self.q.put(j)
+        if stopping:
+            self.q.put(None)
+        return Job("send", first.chat_id, "\n".join(texts))
+
+    def _throttle(self, chat_id: str) -> None:
+        wait = self._last_sent.get(chat_id, 0) + TELEGRAM_MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+
+    def _execute(self, job: Job) -> None:
+        for attempt in range(4):
+            try:
+                if job.kind == "send":
+                    mid = self.tg.send(job.chat_id, job.text)
+                    if job.ref is not None:
+                        job.ref["message_id"] = mid
+                elif job.kind == "edit":
+                    mid = (job.ref or {}).get("message_id")
+                    if mid:
+                        self.tg.edit(job.chat_id, mid, job.text)
+                elif job.kind == "delete":
+                    mid = (job.ref or {}).get("message_id")
+                    if mid:
+                        self.tg.delete(job.chat_id, mid)
+                self._last_sent[job.chat_id] = time.monotonic()
+                return
+            except TelegramError as e:
+                if e.code == 429 or e.retry_after:
+                    pause = max(1, e.retry_after)
+                    log.warning("Telegram bremst (%s): warte %ds", job.chat_id, pause)
+                    time.sleep(pause)
+                    continue
+                if e.code in (400, 403):
+                    # falsche chat_id, Bot aus der Gruppe geworfen, Text unverändert, ...
+                    log.error("Telegram %s an %s: %s", job.kind, job.chat_id, e)
+                    return
+                log.warning("Telegram %s an %s fehlgeschlagen (%s), Versuch %d",
+                            job.kind, job.chat_id, e, attempt + 1)
+                time.sleep(2 * (attempt + 1))
+        log.error("Telegram %s an %s aufgegeben", job.kind, job.chat_id)
+
+
+# ======================= Bot-Logik =======================
+
+def fmt_duration(seconds: float) -> str:
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s} s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}:{s:02d} min"
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d} h"
+
+
+@dataclass
+class Talk:
+    call: str
+    tg: str
+    started: float                       # time.time()
+    start_time: str                      # formatiert
+    refs: Dict[str, dict] = field(default_factory=dict)   # chat_id -> {"message_id": ...}
+
+
+class TalkerBot:
+    def __init__(self, cfg: configparser.ConfigParser, sender: Sender, tgnames: TgNames,
+                 clock: Callable[[], float] = time.time):
+        self.sender = sender
+        self.tgnames = tgnames
+        self.clock = clock
+        self.chat_ids = [c.strip() for c in cfg.get("telegram", "chat_ids").split(",") if c.strip()]
+        self.tg_filter = Matcher(cfg.get("filter", "tgs"))
+        self.call_filter = Matcher(cfg.get("filter", "calls"))
+        self.min_duration = cfg.getfloat("filter", "min_duration")
+        self.tz = ZoneInfo(cfg.get("format", "timezone"))
+        self.time_format = cfg.get("format", "time_format")
+        self.stop_mode = cfg.get("format", "stop_mode").strip().lower()
+        if self.stop_mode not in ("message", "edit", "summary", "none"):
+            raise ValueError(f"stop_mode '{self.stop_mode}' unbekannt (message|edit|summary|none)")
+        self.tpl_start = cfg.get("format", "start", raw=True)
+        self.tpl_stop = cfg.get("format", "stop", raw=True)
+        self.tpl_summary = cfg.get("format", "summary", raw=True)
+        self.stale = cfg.getfloat("format", "stale_minutes") * 60
+        self.active: Dict[str, Talk] = {}
+        self.clients: Optional[int] = None
+        self.lock = threading.Lock()
+
+    # ---- Zeit & Text ----
+    def now_str(self, ts: Optional[float] = None) -> str:
+        return datetime.fromtimestamp(ts if ts is not None else self.clock(), self.tz).strftime(self.time_format)
+
+    def render(self, tpl: str, talk: Talk, duration: Optional[float] = None) -> str:
+        name = self.tgnames.get(talk.tg)
+        values = {
+            "time": self.now_str(),
+            "start_time": talk.start_time,
+            "date": datetime.fromtimestamp(self.clock(), self.tz).strftime("%d.%m.%Y"),
+            "call": talk.call,
+            "tg": talk.tg,
+            "tgname": name,
+            "tgname_paren": f" ({name})" if name else "",
+            "duration": fmt_duration(duration) if duration is not None else "",
+        }
+        try:
+            return tpl.format(**values)
+        except (KeyError, IndexError, ValueError) as e:
+            log.error("Fehler in Vorlage '%s': %s", tpl, e)
+            return f"{values['time']} {talk.call} TG{talk.tg}"
+
+    def broadcast(self, kind: str, text: str, talk: Optional[Talk] = None, mergeable: bool = True) -> None:
+        for chat in self.chat_ids:
+            ref = None
+            if talk is not None:
+                ref = talk.refs.setdefault(chat, {})
+            self.sender.put(Job(kind, chat, text, ref, mergeable))
+
+    # ---- Ereignisse ----
+    def on_event(self, ev: TalkEvent) -> None:
+        if not self.tg_filter.matches(ev.tg) or not self.call_filter.matches(ev.call):
+            log.debug("gefiltert: %s TG%s", ev.call, ev.tg)
+            return
+        with self.lock:
+            if ev.active:
+                self._start(ev)
+            else:
+                self._stop(ev)
+
+    def _start(self, ev: TalkEvent) -> None:
+        cur = self.active.get(ev.call)
+        if cur is not None:
+            if cur.tg == ev.tg:
+                return                              # doppelter Start (mehrere Quellen)
+            self._finish(cur)                       # TG-Wechsel ohne Stop
+        talk = Talk(ev.call, ev.tg, self.clock(), self.now_str())
+        self.active[ev.call] = talk
+        log.info("Start: %s TG%s", ev.call, ev.tg)
+        if self.stop_mode in ("message", "edit", "none"):
+            # im Edit-Modus nicht zusammenfassen, damit die message_id eindeutig bleibt
+            self.broadcast("send", self.render(self.tpl_start, talk), talk,
+                           mergeable=(self.stop_mode != "edit"))
+
+    def _stop(self, ev: TalkEvent) -> None:
+        talk = self.active.pop(ev.call, None)
+        if talk is None:
+            return                                  # Stop ohne Start (z. B. Neustart)
+        self._finish(talk)
+
+    def _finish(self, talk: Talk) -> None:
+        duration = max(0.0, self.clock() - talk.started)
+        log.info("Ende:  %s TG%s nach %s", talk.call, talk.tg, fmt_duration(duration))
+        if self.stop_mode == "message":
+            self.broadcast("send", self.render(self.tpl_stop, talk, duration), talk)
+        elif self.stop_mode == "edit":
+            if duration < self.min_duration:
+                self.broadcast("delete", "", talk)
+            else:
+                self.broadcast("edit", self.render(self.tpl_summary, talk, duration), talk)
+        elif self.stop_mode == "summary":
+            if duration >= self.min_duration:
+                self.broadcast("send", self.render(self.tpl_summary, talk, duration), talk)
+
+    def tick(self) -> None:
+        """Vergessene Talker (kein Stop erhalten) still austragen."""
+        with self.lock:
+            now = self.clock()
+            for call, talk in list(self.active.items()):
+                if now - talk.started > self.stale:
+                    log.warning("Kein Stop für %s TG%s seit %s, trage aus",
+                                call, talk.tg, fmt_duration(now - talk.started))
+                    del self.active[call]
+
+    def on_clients(self, payload: str) -> None:
+        try:
+            self.clients = int(str(payload).strip())
+        except ValueError:
+            pass
+
+    # ---- /status ----
+    def status_text(self) -> str:
+        with self.lock:
+            talks = sorted(self.active.values(), key=lambda t: t.started)
+            lines = []
+            if talks:
+                lines.append("Gerade aktiv:")
+                for t in talks:
+                    name = self.tgnames.get(t.tg)
+                    lines.append(f"{t.start_time} {t.call} TG{t.tg}{' (' + name + ')' if name else ''}, "
+                                 f"{fmt_duration(self.clock() - t.started)}")
+            else:
+                lines.append("Gerade spricht niemand.")
+            if self.clients is not None:
+                lines.append(f"Verbundene Clients: {self.clients}")
+            return "\n".join(lines)
+
+
+# ======================= Telegram-Kommandos =======================
+
+class Commands(threading.Thread):
+    """Beantwortet /start, /id, /status und /hilfe per Long-Polling."""
+
+    def __init__(self, tg: Telegram, bot: TalkerBot, sender: Sender):
+        super().__init__(name="telegram-commands", daemon=True)
+        self.tg, self.bot, self.sender = tg, bot, sender
+        self.offset = 0
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                for upd in self.tg.get_updates(self.offset, timeout=30):
+                    self.offset = max(self.offset, int(upd["update_id"]) + 1)
+                    self.handle(upd.get("message") or {})
+            except TelegramError as e:
+                if e.code == 409:
+                    log.error("getUpdates: ein anderer Prozess nutzt diesen Bot-Token (%s)", e)
+                    time.sleep(30)
+                else:
+                    log.warning("getUpdates: %s", e)
+                    time.sleep(5)
+            except Exception as e:  # noqa: BLE001
+                log.exception("Kommando-Verarbeitung: %s", e)
+                time.sleep(5)
+
+    def handle(self, msg: dict) -> None:
+        text = str(msg.get("text") or "").strip()
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id", ""))
+        if not text.startswith("/") or not chat_id:
+            return
+        cmd = text.split()[0].split("@")[0].lower()
+        allowed = not self.bot.chat_ids or chat_id in self.bot.chat_ids
+        if cmd in ("/start", "/id"):
+            reply = (f"Hallo! Ich melde hier die Aussendungen aus dem FM-Funknetz.\n"
+                     f"Chat-ID: {chat_id}\n"
+                     + ("Dieser Chat ist in der Konfiguration eingetragen."
+                        if chat_id in self.bot.chat_ids else
+                        "Trage diese Chat-ID unter [telegram] chat_ids ein, damit ich hier melde."))
+        elif cmd == "/status":
+            reply = self.bot.status_text() if allowed else "Dieser Chat ist nicht freigegeben."
+        elif cmd in ("/hilfe", "/help"):
+            reply = "/status  wer gerade spricht\n/id  Chat-ID anzeigen\n/hilfe  diese Hilfe"
+        else:
+            return
+        self.sender.put(Job("send", chat_id, reply, mergeable=False))
+
+
+# ======================= MQTT =======================
+
+def make_mqtt(cfg: configparser.ConfigParser, bot: TalkerBot):
+    import paho.mqtt.client as mqtt
+    from paho.mqtt.client import CallbackAPIVersion
+
+    url = urllib.parse.urlparse(cfg.get("mqtt", "url").strip())
+    scheme = (url.scheme or "mqtt").lower()
+    if scheme not in ("mqtt", "mqtts", "tcp", "ssl", "ws", "wss"):
+        raise ValueError(f"MQTT-URL: Schema '{scheme}' unbekannt (mqtt, mqtts, ws, wss)")
+    websockets = scheme in ("ws", "wss")
+    tls = scheme in ("mqtts", "ssl", "wss")
+    port = url.port or (443 if scheme == "wss" else 80 if scheme == "ws" else 8883 if tls else 1883)
+    topics = [t.strip() for t in cfg.get("mqtt", "topics").split(",") if t.strip()]
+    clients_topic = cfg.get("mqtt", "clients_topic").strip()
+    ignore_retained = cfg.getboolean("mqtt", "ignore_retained")
+    client_id = cfg.get("mqtt", "client_id").strip() or f"talkerbot-{random.randrange(16**8):08x}"
+
+    client = mqtt.Client(callback_api_version=CallbackAPIVersion.VERSION2, client_id=client_id,
+                         protocol=mqtt.MQTTv311,
+                         transport="websockets" if websockets else "tcp")
+    if websockets:
+        client.ws_set_options(path=url.path or "/mqtt")
+    if tls:
+        client.tls_set()
+    if cfg.get("mqtt", "username"):
+        client.username_pw_set(cfg.get("mqtt", "username"), cfg.get("mqtt", "password") or None)
+    client.reconnect_delay_set(min_delay=1, max_delay=60)
+
+    def on_connect(cli, userdata, flags, reason, props=None):
+        if getattr(reason, "is_failure", reason != 0):
+            log.error("MQTT verbinden fehlgeschlagen: %s", reason)
+            return
+        log.info("MQTT verbunden mit %s, Topics %s", url.geturl(), ", ".join(topics))
+        for t in topics:
+            cli.subscribe(t, qos=0)
+        if clients_topic:
+            cli.subscribe(clients_topic, qos=0)
+
+    def on_disconnect(cli, userdata, flags, reason, props=None):
+        log.warning("MQTT getrennt (%s), verbinde neu", reason)
+
+    def on_message(cli, userdata, msg):
+        payload = msg.payload.decode("utf-8", errors="replace")
+        if clients_topic and msg.topic == clients_topic:
+            bot.on_clients(payload)
+            return
+        if msg.retain and ignore_retained:
+            log.debug("retained ignoriert: %s %s", msg.topic, payload)
+            return
+        ev = parse_event(msg.topic, payload)
+        if ev is None:
+            log.debug("kein Talker-Payload: %s %s", msg.topic, payload)
+            return
+        bot.on_event(ev)
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    client.connect_async(url.hostname, port, keepalive=30)
+    return client
+
+
+# ======================= Start =======================
+
+def load_config(path: Optional[str]) -> configparser.ConfigParser:
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(DEFAULTS)
+    if path:
+        if not cfg.read(path, encoding="utf-8"):
+            raise FileNotFoundError(path)
+    token = os.environ.get("TALKERBOT_TOKEN") or cfg.get("telegram", "token")
+    cfg.set("telegram", "token", token.strip())
+    return cfg
+
+
+def main(argv: List[str]) -> int:
+    logging.basicConfig(level=os.environ.get("TALKERBOT_LOG", "INFO").upper(),
+                        format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    path = argv[1] if len(argv) > 1 else next(
+        (p for p in ("talkerbot.conf", "/etc/talkerbot.conf") if os.path.exists(p)), None)
+    try:
+        cfg = load_config(path)
+    except FileNotFoundError as e:
+        log.error("Konfigurationsdatei nicht gefunden: %s", e)
+        return 2
+    if not cfg.get("telegram", "token"):
+        log.error("Kein Telegram-Token: [telegram] token=... oder Umgebungsvariable TALKERBOT_TOKEN")
+        return 2
+    if not cfg.get("telegram", "chat_ids").strip():
+        log.warning("Keine chat_ids konfiguriert: ich melde nichts, antworte aber auf /id")
+
+    tg = Telegram(cfg.get("telegram", "token"), cfg.get("telegram", "parse_mode"))
+    sender = Sender(tg)
+    tgnames = TgNames(cfg.get("format", "tgnames"), cfg.getint("format", "tgnames_refresh"))
+    bot = TalkerBot(cfg, sender, tgnames)
+    client = make_mqtt(cfg, bot)
+
+    sender.start()
+    if tgnames.source:
+        threading.Thread(target=tgnames.load, name="tgnames", daemon=True).start()
+    commands = None
+    if cfg.getboolean("telegram", "commands"):
+        commands = Commands(tg, bot, sender)
+        commands.start()
+
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+
+    client.loop_start()
+    log.info("talkerbot läuft, melde an %s", cfg.get("telegram", "chat_ids") or "(niemanden)")
+    try:
+        while not stop.wait(30):
+            bot.tick()
+    finally:
+        client.loop_stop()
+        client.disconnect()
+        if commands:
+            commands.stop()
+        sender.stop()
+        sender.join(timeout=10)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

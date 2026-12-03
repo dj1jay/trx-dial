@@ -1,0 +1,59 @@
+# talkerbot – FM-Funknetz Talker-State (MQTT) -> Telegram
+# Kopieren nach /etc/talkerbot.conf und anpassen. Alles Weggelassene behält den
+# hier gezeigten Standardwert.
+
+[mqtt]
+# Derselbe Broker/Topic wie die Live-Ansicht von dashboard.fm-funknetz.de.
+# Läuft der Bot auf dem Server selbst, geht auch mqtt://localhost:1883
+url = wss://status.thueringen.link/mqtt
+username =
+password =
+# Mehrere Topics mit Komma, Wildcards erlaubt (/server/statethr/+)
+topics = /server/statethr/1
+# Zahl der verbundenen Clients, nur für /status (leer = aus)
+clients_topic = /server/state/logins
+# Leer = zufällige ID
+client_id =
+# Beim Start keine alten (retained) Talker-Meldungen posten
+ignore_retained = yes
+
+[telegram]
+# Token vom @BotFather (Bot: Fm-Funknetz-Lastheard, @FMFunkNetzHeard_bot).
+# Besser NICHT hier eintragen, sondern als Umgebungsvariable TALKERBOT_TOKEN
+# (siehe talkerbot.service), dann kann die Datei lesbar bleiben.
+token =
+# Ziel-Chats, Komma-getrennt. Gruppen haben negative IDs (-100...).
+# Die ID verrät der Bot selbst: ihn in die Gruppe holen und /id schreiben.
+chat_ids =
+# Auf /status, /id, /hilfe antworten
+commands = yes
+# Leer, HTML oder MarkdownV2 (dann müssen die Vorlagen entsprechend escapen)
+parse_mode =
+
+[filter]
+# Leer = alle. Beispiele: 26298, 262*, 2620-2629
+tgs =
+# Leer = alle. Beispiele: DJ1JAY*, DB0*, DK0GH-HS
+calls =
+# Aussendungen kürzer als N Sekunden unterdrücken (Kerchunks).
+# Wirkt nur bei stop_mode = summary (Meldung entfällt) und edit (Meldung wird gelöscht).
+min_duration = 0
+
+[format]
+timezone = Europe/Berlin
+# strftime, z. B. %H:%M oder %H:%M:%S
+time_format = %H:%M
+# message  = zwei Nachrichten: Start und "Talk end" (wie früher)
+# edit     = eine Nachricht, die beim Ende um die Dauer ergänzt wird
+# summary  = erst beim Ende eine Nachricht mit Dauer
+# none     = nur die Start-Nachricht
+stop_mode = message
+# Platzhalter: {time} {start_time} {date} {call} {tg} {tgname} {tgname_paren} {duration}
+start   = {time} {call} spricht TG{tg}{tgname_paren}
+stop    = {time} {call} Talk end
+summary = {start_time} {call} sprach TG{tg}{tgname_paren}, {duration}
+# TG-Namen wie im Dashboard (URL oder lokale Datei "123,Name" je Zeile; leer = aus)
+tgnames = https://master1.fm-funknetz.de/dashtt/tgdb_proxy.php
+tgnames_refresh = 3600
+# Talker ohne Stop-Meldung nach N Minuten vergessen
+stale_minutes = 10

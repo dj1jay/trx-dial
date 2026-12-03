@@ -1,0 +1,21 @@
+[Unit]
+Description=FM-Funknetz Talker (MQTT) -> Telegram
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=talkerbot
+Group=talkerbot
+WorkingDirectory=/opt/talkerbot
+# Token nicht in die Konfigurationsdatei, sondern hierher:
+#   /etc/talkerbot.env  (chmod 600, Inhalt: TALKERBOT_TOKEN=123456:ABC...)
+EnvironmentFile=-/etc/talkerbot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/talkerbot/venv/bin/python /opt/talkerbot/talkerbot.py /etc/talkerbot.conf
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
