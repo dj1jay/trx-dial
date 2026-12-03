@@ -11,3 +11,7 @@ dist/
 
 # JaYTrX integration prototype, kept out of the public repo (gist)
 app-patch/
+
+# Python
+__pycache__/
+*.pyc
