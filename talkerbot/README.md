@@ -6,8 +6,8 @@ denselben MQTT-Topic ab wie die Live-Ansicht von
 Aussendung in einen oder mehrere Telegram-Chats:
 
 ```
-07:30 DJ1JAY-P50 spricht TG26298 (Thüringen)
-07:31 DJ1JAY-P50 Talk end
+07:30:12 DJ1JAY-P50 spricht TG26298 (Thüringen)
+07:31:05 DJ1JAY-P50 Talk end
 ```
 
 Es wird **keine Logdatei gelesen**. Alles kommt aus dem MQTT-Talker-State, der

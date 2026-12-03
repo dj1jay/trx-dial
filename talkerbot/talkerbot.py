@@ -9,8 +9,8 @@
 #   des Dashboards) und schreibt Start/Ende jeder Aussendung in einen   #
 #   oder mehrere Telegram-Chats. Es wird keine Logdatei gelesen.        #
 #                                                                       #
-#       07:30 DJ1JAY-P50 spricht TG26298 (Thüringen)                    #
-#       07:31 DJ1JAY-P50 Talk end                                       #
+#       07:30:12 DJ1JAY-P50 spricht TG26298 (Thüringen)                 #
+#       07:31:05 DJ1JAY-P50 Talk end                                    #
 #                                                                       #
 #######            FM-Funknetz.de by DJ1JAY / Jens              #########
 #########################################################################
@@ -66,7 +66,7 @@ DEFAULTS = {
     },
     "format": {
         "timezone": "Europe/Berlin",
-        "time_format": "%H:%M",
+        "time_format": "%H:%M:%S",
         "stop_mode": "message",
         "start": "{time} {call} spricht TG{tg}{tgname_paren}",
         "stop": "{time} {call} Talk end",

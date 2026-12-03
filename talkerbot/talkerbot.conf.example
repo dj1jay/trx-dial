@@ -47,8 +47,8 @@ min_duration = 0
 
 [format]
 timezone = Europe/Berlin
-# strftime, z. B. %H:%M oder %H:%M:%S
-time_format = %H:%M
+# strftime, z. B. %H:%M:%S oder %H:%M
+time_format = %H:%M:%S
 # message  = zwei Nachrichten: Start und "Talk end" (wie früher)
 # edit     = eine Nachricht, die beim Ende um die Dauer ergänzt wird
 # summary  = erst beim Ende eine Nachricht mit Dauer

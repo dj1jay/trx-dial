@@ -131,8 +131,8 @@ class BotMessageModeTest(unittest.TestCase):
         self.assertEqual(len(texts), 4)
         self.assertEqual(texts[0][0], "-100123")
         self.assertEqual(texts[1][0], "42")
-        self.assertRegex(texts[0][1], r"^\d\d:\d\d DJ1JAY-P50 spricht TG26298 \(Thüringen\)$")
-        self.assertRegex(texts[2][1], r"^\d\d:\d\d DJ1JAY-P50 Talk end$")
+        self.assertRegex(texts[0][1], r"^\d\d:\d\d:\d\d DJ1JAY-P50 spricht TG26298 \(Thüringen\)$")
+        self.assertRegex(texts[2][1], r"^\d\d:\d\d:\d\d DJ1JAY-P50 Talk end$")
         self.assertEqual(bot.active, {})
 
     def test_duplicate_start_and_stop_without_start(self):
