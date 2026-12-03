@@ -73,6 +73,8 @@ DEFAULTS = {
         "summary": "{start_time} {call} sprach TG{tg}{tgname_paren}, {duration}",
         "tgnames": "https://master1.fm-funknetz.de/dashtt/tgdb_proxy.php",
         "tgnames_refresh": "3600",
+        "tgnames_retry": "300",
+        "tgnames_cache": "/var/lib/talkerbot/tgnames.csv",
         "stale_minutes": "10",
     },
 }
@@ -177,41 +179,91 @@ def parse_tgdb(text: str) -> Dict[str, str]:
 
 
 class TgNames:
-    def __init__(self, source: str, refresh: int):
+    """TG-Namen wie im Dashboard. Laden passiert immer im Hintergrund, damit
+    ein hängender Abruf keine Meldung verzögert. Die letzte gute Liste wird in
+    cache_file gesichert und beim Start wieder gelesen; nach einem Fehlschlag
+    wird nach retry Sekunden erneut versucht, sonst nach refresh Sekunden."""
+
+    TIMEOUT = 30
+
+    def __init__(self, source: str, refresh: int, cache_file: str = "", retry: int = 300):
         self.source = (source or "").strip()
         self.refresh = max(60, refresh)
+        self.retry = max(30, retry)
+        self.cache_file = (cache_file or "").strip()
         self._names: Dict[str, str] = {}
-        self._loaded = 0.0
+        self._next = 0.0                     # monotonic: nächster Ladeversuch
         self._lock = threading.Lock()
+        self._load_lock = threading.Lock()    # nie zwei Ladevorgänge gleichzeitig
+        self._loading = False
+        if self.cache_file and os.path.exists(self.cache_file):
+            try:
+                with open(self.cache_file, "r", encoding="utf-8") as f:
+                    self._names = parse_tgdb(f.read())
+                log.info("TG-Namen aus Cache %s: %d Einträge", self.cache_file, len(self._names))
+            except OSError as e:
+                log.warning("TG-Namen-Cache %s nicht lesbar: %s", self.cache_file, e)
+
+    def __len__(self) -> int:
+        return len(self._names)
 
     def get(self, tg: str) -> str:
         if not self.source:
             return ""
-        with self._lock:
-            due = time.monotonic() - self._loaded > self.refresh
-        if due:
-            self.load()
+        self.refresh_if_due()
         return self._names.get(str(tg), "")
 
-    def load(self) -> None:
+    def refresh_if_due(self) -> None:
         with self._lock:
-            self._loaded = time.monotonic()   # auch bei Fehlern nicht hämmern
+            if self._loading or time.monotonic() < self._next:
+                return
+            self._loading = True
+        threading.Thread(target=self.load, name="tgnames", daemon=True).start()
+
+    def _fetch(self) -> str:
+        if self.source.startswith(("http://", "https://")):
+            req = urllib.request.Request(self.source, headers={"User-Agent": "talkerbot"})
+            with urllib.request.urlopen(req, timeout=self.TIMEOUT) as r:
+                return r.read().decode("utf-8", errors="replace")
+        with open(self.source, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def load(self) -> bool:
+        """Lädt synchron (wird normalerweise im Hintergrund aufgerufen)."""
+        with self._load_lock:
+            return self._load()
+
+    def _load(self) -> bool:
+        ok = False
         try:
-            if self.source.startswith(("http://", "https://")):
-                req = urllib.request.Request(self.source, headers={"User-Agent": "talkerbot"})
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    text = r.read().decode("utf-8", errors="replace")
-            else:
-                with open(self.source, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-            names = parse_tgdb(text)
+            names = parse_tgdb(self._fetch())
             if names:
                 self._names = names
+                ok = True
                 log.info("TG-Namen geladen: %d Einträge", len(names))
+                self._save_cache(names)
             else:
                 log.warning("TG-Namen: keine Einträge in %s gefunden", self.source)
         except Exception as e:  # noqa: BLE001
-            log.warning("TG-Namen konnten nicht geladen werden: %s", e)
+            log.warning("TG-Namen konnten nicht geladen werden (%s), nächster Versuch in %d s%s",
+                        e, self.retry, f", nutze {len(self._names)} gecachte" if self._names else "")
+        finally:
+            with self._lock:
+                self._next = time.monotonic() + (self.refresh if ok else self.retry)
+                self._loading = False
+        return ok
+
+    def _save_cache(self, names: Dict[str, str]) -> None:
+        if not self.cache_file or self.source == self.cache_file:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.cache_file) or ".", exist_ok=True)
+            tmp = self.cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("".join(f"{tg},{name}\n" for tg, name in sorted(names.items())))
+            os.replace(tmp, self.cache_file)
+        except OSError as e:
+            log.warning("TG-Namen-Cache %s nicht schreibbar: %s", self.cache_file, e)
 
 
 # ======================= Telegram =======================
@@ -772,7 +824,8 @@ def main(argv: List[str]) -> int:
         return 2
     tg = Telegram(cfg.get("telegram", "token"), cfg.get("telegram", "parse_mode"))
     sender = Sender(tg)
-    tgnames = TgNames(cfg.get("format", "tgnames"), cfg.getint("format", "tgnames_refresh"))
+    tgnames = TgNames(cfg.get("format", "tgnames"), cfg.getint("format", "tgnames_refresh"),
+                      cfg.get("format", "tgnames_cache"), cfg.getint("format", "tgnames_retry"))
     bot = TalkerBot(cfg, sender, tgnames)
     sender.on_unreachable = bot.chats.remove
     if not bot.chat_ids:
@@ -784,7 +837,7 @@ def main(argv: List[str]) -> int:
 
     sender.start()
     if tgnames.source:
-        threading.Thread(target=tgnames.load, name="tgnames", daemon=True).start()
+        tgnames.refresh_if_due()
     commands = None
     if cfg.getboolean("telegram", "commands"):
         commands = Commands(tg, bot, sender)

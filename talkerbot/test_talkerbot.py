@@ -114,6 +114,48 @@ class TgdbTest(unittest.TestCase):
         self.assertEqual(names, {"26298": "Thüringen", "262": "Deutschland", "1": "Welt weit"})
 
 
+class TgNamesTest(unittest.TestCase):
+    def test_file_source_cache_and_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "tgdb.txt")
+            cache = os.path.join(d, "state", "tgnames.csv")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("26298,Thüringen\n")
+            names = tb.TgNames(src, refresh=3600, cache_file=cache, retry=300)
+            self.assertEqual(names.get("26298"), "")           # noch nicht geladen, blockiert nicht
+            self.assertTrue(names.load())
+            self.assertEqual(names.get("26298"), "Thüringen")
+            with open(cache, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "26298,Thüringen\n")
+            # Quelle weg: Fehlschlag, alte Namen bleiben, Retry statt Refresh
+            os.remove(src)
+            self.assertFalse(names.load())
+            self.assertEqual(names.get("26298"), "Thüringen")
+            self.assertLess(names._next - __import__("time").monotonic(), 301)
+            # Neustart ohne Quelle: Cache wird gelesen
+            again = tb.TgNames(src, 3600, cache_file=cache)
+            self.assertEqual(len(again), 1)
+            self.assertEqual(again._names["26298"], "Thüringen")
+
+    def test_get_does_not_block(self):
+        class Slow(tb.TgNames):
+            def _fetch(self):
+                import time
+                time.sleep(2)
+                return "1,Welt"
+        names = Slow("http://example.invalid/x", 3600)
+        t0 = __import__("time").monotonic()
+        self.assertEqual(names.get("1"), "")
+        self.assertLess(__import__("time").monotonic() - t0, 0.5)
+        import time
+        time.sleep(2.5)
+        self.assertEqual(names.get("1"), "Welt")
+
+    def test_disabled(self):
+        names = tb.TgNames("", 3600)
+        self.assertEqual(names.get("1"), "")
+
+
 class DurationTest(unittest.TestCase):
     def test_format(self):
         self.assertEqual(tb.fmt_duration(42), "42 s")

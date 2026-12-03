@@ -60,6 +60,10 @@ stop    = {time} {call} Talk end
 summary = {start_time} {call} sprach TG{tg}{tgname_paren}, {duration}
 # TG-Namen wie im Dashboard (URL oder lokale Datei "123,Name" je Zeile; leer = aus)
 tgnames = https://master1.fm-funknetz.de/dashtt/tgdb_proxy.php
+# Neu laden alle N Sekunden; nach einem Fehlschlag (z. B. Timeout) schon nach tgnames_retry
 tgnames_refresh = 3600
+tgnames_retry = 300
+# Letzte gute Liste, wird beim Start gelesen, wenn die URL nicht erreichbar ist (leer = aus)
+tgnames_cache = /var/lib/talkerbot/tgnames.csv
 # Talker ohne Stop-Meldung nach N Minuten vergessen
 stale_minutes = 10

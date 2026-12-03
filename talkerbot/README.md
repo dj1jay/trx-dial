@@ -41,6 +41,10 @@ Die Texte sind Vorlagen mit den Platzhaltern `{time}`, `{start_time}`,
 `{date}`, `{call}`, `{tg}`, `{tgname}`, `{tgname_paren}` (` (Name)` oder leer)
 und `{duration}`. TG-Namen kommen wie im Dashboard von
 `tgdb_proxy.php`, alternativ aus einer lokalen Datei (`123,Name` je Zeile).
+Das Laden läuft im Hintergrund und verzögert keine Meldung. Klappt der Abruf
+nicht (Timeout, Server nicht erreichbar), meldet der Bot ohne Namen weiter,
+nimmt die zuletzt geladene Liste aus `tgnames_cache` und versucht es nach
+`tgnames_retry` Sekunden erneut.
 
 Filter: `tgs` und `calls` als Kommaliste, exakt (`26298`), Präfix (`262*`),
 Bereich (`2620-2629`) oder Wildcard (`DJ1JAY*`). Leer = alles.
