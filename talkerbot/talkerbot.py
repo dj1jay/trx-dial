@@ -71,7 +71,7 @@ DEFAULTS = {
         "start": "{time} {call} spricht TG{tg}{tgname_paren}",
         "stop": "{time} {call} Talk end",
         "summary": "{start_time} {call} sprach TG{tg}{tgname_paren}, {duration}",
-        "tgnames": "https://master1.fm-funknetz.de/dashtt/tgdb_proxy.php",
+        "tgnames": "https://dashboard.fm-funknetz.de/tgdb.php",
         "tgnames_refresh": "3600",
         "tgnames_retry": "300",
         "tgnames_cache": "/var/lib/talkerbot/tgnames.csv",
@@ -157,10 +157,47 @@ class Matcher:
 
 # ======================= TG-Namen =======================
 
-def parse_tgdb(text: str) -> Dict[str, str]:
-    """TG-Datenbank wie im Dashboard: PHP-Array ('123' => 'Name') oder
-    Zeilen "123,Name" / "123;Name" / "123<TAB>Name" / "123 Name"."""
+def _tgdb_from_json(data) -> Dict[str, str]:
+    """{"26298":"Thüringen"} | [{"tg":26298,"name":"Thüringen"}, ...] |
+    [[26298,"Thüringen"], ...] | {"tgs": <eins davon>}"""
     names: Dict[str, str] = {}
+    if isinstance(data, dict):
+        if all(str(k).isdigit() for k in data) and data:
+            for k, v in data.items():
+                if isinstance(v, dict):
+                    v = v.get("name") or v.get("label") or v.get("title") or v.get("tgname") or ""
+                names[str(k)] = str(v).strip()
+            return names
+        for v in data.values():                      # z. B. {"tgs": [...]} oder {"data": {...}}
+            if isinstance(v, (dict, list)):
+                names = _tgdb_from_json(v)
+                if names:
+                    return names
+        return names
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                tg = next((item[k] for k in ("tg", "TG", "id", "talkgroup", "tgid", "number") if k in item), None)
+                name = next((item[k] for k in ("name", "label", "title", "tgname", "beschreibung") if k in item), "")
+                if tg is not None and str(tg).strip().isdigit():
+                    names[str(tg).strip()] = str(name).strip()
+            elif isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[0]).strip().isdigit():
+                names[str(item[0]).strip()] = str(item[1]).strip()
+    return names
+
+
+def parse_tgdb(text: str) -> Dict[str, str]:
+    """TG-Datenbank wie im Dashboard (tgdb.php): JSON, PHP-Array
+    ('123' => 'Name') oder Zeilen "123,Name" / "123;Name" / "123<TAB>Name" / "123 Name"."""
+    names: Dict[str, str] = {}
+    stripped = text.strip()
+    if stripped[:1] in "[{":
+        try:
+            names = _tgdb_from_json(json.loads(stripped))
+        except ValueError:
+            pass
+        if names:
+            return names
     for m in re.finditer(r"['\"](\d+)['\"]\s*=>\s*['\"]([^'\"]*)['\"]", text):
         names[m.group(1)] = m.group(2).strip()
     if names:

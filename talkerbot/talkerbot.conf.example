@@ -59,7 +59,7 @@ start   = {time} {call} spricht TG{tg}{tgname_paren}
 stop    = {time} {call} Talk end
 summary = {start_time} {call} sprach TG{tg}{tgname_paren}, {duration}
 # TG-Namen wie im Dashboard (URL oder lokale Datei "123,Name" je Zeile; leer = aus)
-tgnames = https://master1.fm-funknetz.de/dashtt/tgdb_proxy.php
+tgnames = https://dashboard.fm-funknetz.de/tgdb.php
 # Neu laden alle N Sekunden; nach einem Fehlschlag (z. B. Timeout) schon nach tgnames_retry
 tgnames_refresh = 3600
 tgnames_retry = 300

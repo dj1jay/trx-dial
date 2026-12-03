@@ -40,7 +40,7 @@ beendet und die neue gemeldet. Bleibt ein Stop aus, wird der Talker nach
 Die Texte sind Vorlagen mit den Platzhaltern `{time}`, `{start_time}`,
 `{date}`, `{call}`, `{tg}`, `{tgname}`, `{tgname_paren}` (` (Name)` oder leer)
 und `{duration}`. TG-Namen kommen wie im Dashboard von
-`tgdb_proxy.php`, alternativ aus einer lokalen Datei (`123,Name` je Zeile).
+`tgdb.php`, alternativ aus einer lokalen Datei (`123,Name` je Zeile).
 Das Laden läuft im Hintergrund und verzögert keine Meldung. Klappt der Abruf
 nicht (Timeout, Server nicht erreichbar), meldet der Bot ohne Namen weiter,
 nimmt die zuletzt geladene Liste aus `tgnames_cache` und versucht es nach

@@ -109,6 +109,15 @@ class TgdbTest(unittest.TestCase):
         names = tb.parse_tgdb("<?php return array('26298' => 'Thüringen', \"262\" => \"Deutschland\");")
         self.assertEqual(names, {"26298": "Thüringen", "262": "Deutschland"})
 
+    def test_json_forms(self):
+        want = {"26298": "Thüringen", "262": "Deutschland"}
+        self.assertEqual(tb.parse_tgdb('{"26298":"Thüringen","262":"Deutschland"}'), want)
+        self.assertEqual(tb.parse_tgdb('[{"tg":26298,"name":"Thüringen"},{"tg":"262","name":"Deutschland"}]'), want)
+        self.assertEqual(tb.parse_tgdb('[[26298,"Thüringen"],["262","Deutschland"]]'), want)
+        self.assertEqual(tb.parse_tgdb('{"tgs":{"26298":{"name":"Thüringen"},"262":{"name":"Deutschland"}}}'), want)
+        self.assertEqual(tb.parse_tgdb('{"status":"ok","data":[{"id":26298,"label":"Thüringen"},{"id":262,"label":"Deutschland"}]}'), want)
+        self.assertEqual(tb.parse_tgdb("[]"), {})
+
     def test_lines(self):
         names = tb.parse_tgdb("# kommentar\n26298,Thüringen\n262;Deutschland\n1 Welt weit\n\n")
         self.assertEqual(names, {"26298": "Thüringen", "262": "Deutschland", "1": "Welt weit"})
