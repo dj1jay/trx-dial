@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Tests für talkerbot: python3 -m unittest test_talkerbot -v"""
 import configparser
+import json
+import os
+import tempfile
 import unittest
 
 import talkerbot as tb
@@ -10,6 +13,7 @@ def make_cfg(**overrides):
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_dict(tb.DEFAULTS)
     cfg.set("telegram", "chat_ids", "-100123, 42")
+    cfg.set("telegram", "chats_file", "")        # nichts auf die Platte schreiben
     cfg.set("format", "tgnames", "")
     for key, val in overrides.items():
         section, option = key.split("__")
@@ -272,21 +276,101 @@ class SenderTest(unittest.TestCase):
         self.assertEqual([c[0] for c in tg.calls], ["send", "send"])
 
 
+class ChatListTest(unittest.TestCase):
+    def test_static_only(self):
+        chats = tb.ChatList("1, 2", "", auto=False)
+        self.assertEqual(chats.all(), ["1", "2"])
+        self.assertFalse(chats.add("3"))
+        self.assertEqual(chats.all(), ["1", "2"])
+
+    def test_learn_and_persist(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sub", "chats.json")
+            chats = tb.ChatList("1", path)
+            self.assertTrue(chats.add("-100555", "Testgruppe"))
+            self.assertFalse(chats.add("-100555", "Testgruppe"))     # schon bekannt
+            self.assertFalse(chats.add("1"))                          # fest, nicht lernen
+            self.assertEqual(chats.all(), ["1", "-100555"])
+            with open(path) as f:
+                self.assertEqual(json.load(f), {"-100555": "Testgruppe"})
+            again = tb.ChatList("1", path)
+            self.assertIn("-100555", again)
+            self.assertTrue(again.remove("-100555"))
+            self.assertFalse(again.remove("-100555"))
+            self.assertFalse(again.remove("1"))                      # feste bleiben
+            with open(path) as f:
+                self.assertEqual(json.load(f), {})
+
+
 class CommandsTest(unittest.TestCase):
-    def test_commands(self):
+    def test_id_and_status(self):
         bot, sender, _ = make_bot()
         cmds = tb.Commands(None, bot, sender)
         cmds.handle({"text": "/id", "chat": {"id": 999}})
         self.assertIn("Chat-ID: 999", sender.jobs[-1].text)
-        self.assertIn("Trage diese Chat-ID", sender.jobs[-1].text)
+        self.assertIn("nicht", sender.jobs[-1].text)
         cmds.handle({"text": "/status@FMFunkNetzHeard_bot", "chat": {"id": 999}})
-        self.assertIn("nicht freigegeben", sender.jobs[-1].text)
+        self.assertIn("nicht aktiv", sender.jobs[-1].text)
         cmds.handle({"text": "/status", "chat": {"id": 42}})
         self.assertIn("niemand", sender.jobs[-1].text)
         n = len(sender.jobs)
         cmds.handle({"text": "hallo", "chat": {"id": 42}})
         cmds.handle({"text": "/unbekannt", "chat": {"id": 42}})
         self.assertEqual(len(sender.jobs), n)
+
+    def test_an_aus(self):
+        bot, sender, _ = make_bot()
+        cmds = tb.Commands(None, bot, sender)
+        cmds.handle({"text": "/an", "chat": {"id": -100777, "title": "OV-Runde"}})
+        self.assertIn("Ab jetzt", sender.jobs[-1].text)
+        self.assertEqual(bot.chat_ids, ["-100123", "42", "-100777"])
+        cmds.handle({"text": "/start", "chat": {"id": -100777}})
+        self.assertIn("schon", sender.jobs[-1].text)
+        bot.on_event(tb.TalkEvent("DJ1JAY-P50", "26298", True))
+        self.assertEqual([j.chat_id for j in sender.jobs[-3:]], ["-100123", "42", "-100777"])
+        cmds.handle({"text": "/aus", "chat": {"id": -100777}})
+        self.assertIn("nichts mehr", sender.jobs[-1].text)
+        self.assertNotIn("-100777", bot.chat_ids)
+        cmds.handle({"text": "/aus", "chat": {"id": 42}})
+        self.assertIn("fest", sender.jobs[-1].text)
+        self.assertIn("42", bot.chat_ids)
+
+    def test_an_without_auto(self):
+        bot, sender, _ = make_bot(telegram__auto_chats="no")
+        cmds = tb.Commands(None, bot, sender)
+        cmds.handle({"text": "/an", "chat": {"id": 5}})
+        self.assertIn("Trage diese Chat-ID", sender.jobs[-1].text)
+        self.assertNotIn("5", bot.chat_ids)
+
+    def test_membership(self):
+        bot, sender, _ = make_bot()
+        cmds = tb.Commands(None, bot, sender)
+        cmds.handle_membership({"chat": {"id": -100888, "title": "FM-Funknetz"},
+                                "new_chat_member": {"status": "member"}})
+        self.assertIn("-100888", bot.chat_ids)
+        self.assertIn("Hallo", sender.jobs[-1].text)
+        cmds.handle_membership({"chat": {"id": -100888}, "new_chat_member": {"status": "administrator"}})
+        self.assertEqual(len(sender.jobs), 1)                         # keine zweite Begrüßung
+        cmds.handle_membership({"chat": {"id": -100888}, "new_chat_member": {"status": "kicked"}})
+        self.assertNotIn("-100888", bot.chat_ids)
+
+
+class UnreachableTest(unittest.TestCase):
+    def test_kicked_chat_removed(self):
+        bot, _, _ = make_bot()
+        bot.chats.add("-100999", "Weg")
+        removed = []
+        tg = FakeTelegram()
+        s = tb.Sender(tg, on_unreachable=lambda c: removed.append(c))
+        s.on_unreachable = bot.chats.remove
+
+        def send(chat_id, text):
+            raise tb.TelegramError("Forbidden: bot was kicked from the supergroup chat", 403)
+        tg.send = send
+        s._execute(tb.Job("send", "-100999", "x"))
+        self.assertNotIn("-100999", bot.chat_ids)
+        s._execute(tb.Job("send", "42", "x"))                          # fest: bleibt
+        self.assertIn("42", bot.chat_ids)
 
 
 if __name__ == "__main__":

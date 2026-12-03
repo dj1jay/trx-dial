@@ -54,6 +54,8 @@ DEFAULTS = {
     "telegram": {
         "token": "",
         "chat_ids": "",
+        "auto_chats": "yes",
+        "chats_file": "/var/lib/talkerbot/chats.json",
         "commands": "yes",
         "parse_mode": "",
     },
@@ -263,7 +265,72 @@ class Telegram:
 
     def get_updates(self, offset: int, timeout: int = 30) -> list:
         return self.call("getUpdates", offset=offset, timeout=timeout,
-                         allowed_updates='["message"]') or []
+                         allowed_updates='["message","my_chat_member"]') or []
+
+
+class ChatList:
+    """Ziel-Chats: feste IDs aus der Konfiguration plus gelernte Chats
+    (Gruppen, in die der Bot geholt wurde, oder /an), in einer JSON-Datei."""
+
+    def __init__(self, static: str, path: str = "", auto: bool = True):
+        self.static = [c.strip() for c in (static or "").split(",") if c.strip()]
+        self.path = (path or "").strip() if auto else ""
+        self.auto = auto
+        self.learned: Dict[str, str] = {}
+        self._lock = threading.Lock()
+        if self.path and os.path.exists(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.learned = {str(k): str(v) for k, v in dict(data).items()}
+                log.info("%d gelernte Chats aus %s", len(self.learned), self.path)
+            except (OSError, ValueError) as e:
+                log.error("Chat-Liste %s nicht lesbar: %s", self.path, e)
+
+    def all(self) -> List[str]:
+        with self._lock:
+            return self.static + [c for c in self.learned if c not in self.static]
+
+    def __contains__(self, chat_id) -> bool:
+        return str(chat_id) in self.all()
+
+    def is_static(self, chat_id) -> bool:
+        return str(chat_id) in self.static
+
+    def add(self, chat_id, title: str = "") -> bool:
+        """True, wenn der Chat neu dazukam."""
+        chat_id = str(chat_id)
+        if not self.auto or chat_id in self.static:
+            return False
+        with self._lock:
+            new = chat_id not in self.learned
+            self.learned[chat_id] = title or self.learned.get(chat_id, "")
+            self._save()
+        if new:
+            log.info("Neuer Chat: %s %s", chat_id, title)
+        return new
+
+    def remove(self, chat_id) -> bool:
+        chat_id = str(chat_id)
+        with self._lock:
+            if chat_id not in self.learned:
+                return False
+            title = self.learned.pop(chat_id)
+            self._save()
+        log.info("Chat entfernt: %s %s", chat_id, title)
+        return True
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.learned, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log.error("Chat-Liste %s nicht schreibbar: %s", self.path, e)
 
 
 @dataclass
@@ -280,9 +347,10 @@ class Sender(threading.Thread):
     (ca. 1 Nachricht/s pro Chat) und fasst bei Rückstau mehrere Zeilen
     an denselben Chat zu einer Nachricht zusammen."""
 
-    def __init__(self, tg: Telegram):
+    def __init__(self, tg: Telegram, on_unreachable: Optional[Callable[[str], None]] = None):
         super().__init__(name="telegram-sender", daemon=True)
         self.tg = tg
+        self.on_unreachable = on_unreachable
         self.q: "queue.Queue[Optional[Job]]" = queue.Queue()
         self._last_sent: Dict[str, float] = {}
 
@@ -354,6 +422,10 @@ class Sender(threading.Thread):
                 if e.code in (400, 403):
                     # falsche chat_id, Bot aus der Gruppe geworfen, Text unverändert, ...
                     log.error("Telegram %s an %s: %s", job.kind, job.chat_id, e)
+                    desc = str(e).lower()
+                    if job.kind == "send" and self.on_unreachable and (
+                            e.code == 403 or "chat not found" in desc or "group chat was upgraded" in desc):
+                        self.on_unreachable(job.chat_id)
                     return
                 log.warning("Telegram %s an %s fehlgeschlagen (%s), Versuch %d",
                             job.kind, job.chat_id, e, attempt + 1)
@@ -389,7 +461,8 @@ class TalkerBot:
         self.sender = sender
         self.tgnames = tgnames
         self.clock = clock
-        self.chat_ids = [c.strip() for c in cfg.get("telegram", "chat_ids").split(",") if c.strip()]
+        self.chats = ChatList(cfg.get("telegram", "chat_ids"), cfg.get("telegram", "chats_file"),
+                              cfg.getboolean("telegram", "auto_chats"))
         self.tg_filter = Matcher(cfg.get("filter", "tgs"))
         self.call_filter = Matcher(cfg.get("filter", "calls"))
         self.min_duration = cfg.getfloat("filter", "min_duration")
@@ -405,6 +478,10 @@ class TalkerBot:
         self.active: Dict[str, Talk] = {}
         self.clients: Optional[int] = None
         self.lock = threading.Lock()
+
+    @property
+    def chat_ids(self) -> List[str]:
+        return self.chats.all()
 
     # ---- Zeit & Text ----
     def now_str(self, ts: Optional[float] = None) -> str:
@@ -517,7 +594,8 @@ class TalkerBot:
 # ======================= Telegram-Kommandos =======================
 
 class Commands(threading.Thread):
-    """Beantwortet /start, /id, /status und /hilfe per Long-Polling."""
+    """Beantwortet /an, /aus, /id, /status und /hilfe per Long-Polling und
+    merkt sich Gruppen, in die der Bot geholt wird."""
 
     def __init__(self, tg: Telegram, bot: TalkerBot, sender: Sender):
         super().__init__(name="telegram-commands", daemon=True)
@@ -533,7 +611,10 @@ class Commands(threading.Thread):
             try:
                 for upd in self.tg.get_updates(self.offset, timeout=30):
                     self.offset = max(self.offset, int(upd["update_id"]) + 1)
-                    self.handle(upd.get("message") or {})
+                    if "my_chat_member" in upd:
+                        self.handle_membership(upd["my_chat_member"])
+                    else:
+                        self.handle(upd.get("message") or {})
             except TelegramError as e:
                 if e.code == 409:
                     log.error("getUpdates: ein anderer Prozess nutzt diesen Bot-Token (%s)", e)
@@ -545,6 +626,25 @@ class Commands(threading.Thread):
                 log.exception("Kommando-Verarbeitung: %s", e)
                 time.sleep(5)
 
+    @staticmethod
+    def chat_title(chat: dict) -> str:
+        return str(chat.get("title") or chat.get("username") or chat.get("first_name") or "")
+
+    def handle_membership(self, upd: dict) -> None:
+        """Bot wurde in eine Gruppe geholt oder entfernt."""
+        chat = upd.get("chat") or {}
+        chat_id = str(chat.get("id", ""))
+        status = str((upd.get("new_chat_member") or {}).get("status", ""))
+        if not chat_id:
+            return
+        if status in ("member", "administrator", "restricted"):
+            if self.bot.chats.add(chat_id, self.chat_title(chat)):
+                self.sender.put(Job("send", chat_id,
+                                    "Hallo! Ab jetzt melde ich hier die Aussendungen aus dem FM-Funknetz.\n"
+                                    "/aus beendet das, /hilfe zeigt alle Kommandos.", mergeable=False))
+        elif status in ("left", "kicked"):
+            self.bot.chats.remove(chat_id)
+
     def handle(self, msg: dict) -> None:
         text = str(msg.get("text") or "").strip()
         chat = msg.get("chat") or {}
@@ -552,17 +652,30 @@ class Commands(threading.Thread):
         if not text.startswith("/") or not chat_id:
             return
         cmd = text.split()[0].split("@")[0].lower()
-        allowed = not self.bot.chat_ids or chat_id in self.bot.chat_ids
-        if cmd in ("/start", "/id"):
-            reply = (f"Hallo! Ich melde hier die Aussendungen aus dem FM-Funknetz.\n"
-                     f"Chat-ID: {chat_id}\n"
-                     + ("Dieser Chat ist in der Konfiguration eingetragen."
-                        if chat_id in self.bot.chat_ids else
-                        "Trage diese Chat-ID unter [telegram] chat_ids ein, damit ich hier melde."))
+        chats = self.bot.chats
+        if cmd in ("/start", "/an", "/on"):
+            if chat_id in chats:
+                reply = "Ich melde hier schon. /aus beendet das."
+            elif chats.add(chat_id, self.chat_title(chat)):
+                reply = "Ab jetzt melde ich hier die Aussendungen aus dem FM-Funknetz. /aus beendet das."
+            else:
+                reply = (f"Chat-ID: {chat_id}\n"
+                         "Trage diese Chat-ID unter [telegram] chat_ids ein, damit ich hier melde.")
+        elif cmd in ("/aus", "/stop", "/off"):
+            if chats.is_static(chat_id):
+                reply = "Dieser Chat ist fest in der Konfiguration eingetragen, das kann ich nicht abschalten."
+            elif chats.remove(chat_id):
+                reply = "Ok, hier melde ich nichts mehr. /an schaltet es wieder ein."
+            else:
+                reply = "Hier war ich gar nicht aktiv."
+        elif cmd == "/id":
+            reply = f"Chat-ID: {chat_id}\n" + (
+                "Hier melde ich." if chat_id in chats else "Hier melde ich nicht (/an schaltet es ein).")
         elif cmd == "/status":
-            reply = self.bot.status_text() if allowed else "Dieser Chat ist nicht freigegeben."
+            reply = self.bot.status_text() if chat_id in chats else "Hier bin ich nicht aktiv (/an schaltet es ein)."
         elif cmd in ("/hilfe", "/help"):
-            reply = "/status  wer gerade spricht\n/id  Chat-ID anzeigen\n/hilfe  diese Hilfe"
+            reply = ("/an  Aussendungen hier melden\n/aus  nicht mehr melden\n"
+                     "/status  wer gerade spricht\n/id  Chat-ID anzeigen\n/hilfe  diese Hilfe")
         else:
             return
         self.sender.put(Job("send", chat_id, reply, mergeable=False))
@@ -657,13 +770,16 @@ def main(argv: List[str]) -> int:
     if not cfg.get("telegram", "token"):
         log.error("Kein Telegram-Token: [telegram] token=... oder Umgebungsvariable TALKERBOT_TOKEN")
         return 2
-    if not cfg.get("telegram", "chat_ids").strip():
-        log.warning("Keine chat_ids konfiguriert: ich melde nichts, antworte aber auf /id")
-
     tg = Telegram(cfg.get("telegram", "token"), cfg.get("telegram", "parse_mode"))
     sender = Sender(tg)
     tgnames = TgNames(cfg.get("format", "tgnames"), cfg.getint("format", "tgnames_refresh"))
     bot = TalkerBot(cfg, sender, tgnames)
+    sender.on_unreachable = bot.chats.remove
+    if not bot.chat_ids:
+        if cfg.getboolean("telegram", "auto_chats") and cfg.getboolean("telegram", "commands"):
+            log.warning("Noch keine Chats: hol mich in eine Gruppe oder schreib mir /an")
+        else:
+            log.warning("Keine chat_ids konfiguriert: ich melde nichts")
     client = make_mqtt(cfg, bot)
 
     sender.start()
@@ -679,7 +795,7 @@ def main(argv: List[str]) -> int:
         signal.signal(sig, lambda *_: stop.set())
 
     client.loop_start()
-    log.info("talkerbot läuft, melde an %s", cfg.get("telegram", "chat_ids") or "(niemanden)")
+    log.info("talkerbot läuft, melde an %s", ", ".join(bot.chat_ids) or "(niemanden)")
     try:
         while not stop.wait(30):
             bot.tick()

@@ -22,10 +22,16 @@ ignore_retained = yes
 # Besser NICHT hier eintragen, sondern als Umgebungsvariable TALKERBOT_TOKEN
 # (siehe talkerbot.service), dann kann die Datei lesbar bleiben.
 token =
-# Ziel-Chats, Komma-getrennt. Gruppen haben negative IDs (-100...).
-# Die ID verrät der Bot selbst: ihn in die Gruppe holen und /id schreiben.
+# Feste Ziel-Chats, Komma-getrennt. Kann leer bleiben: mit auto_chats merkt
+# sich der Bot jede Gruppe selbst, in die er geholt wird (oder in der jemand
+# /an schreibt), /aus oder Rauswurf entfernt sie wieder. Gruppen haben
+# negative IDs (-100...), /id zeigt sie an.
 chat_ids =
-# Auf /status, /id, /hilfe antworten
+auto_chats = yes
+# Hier stehen die gelernten Chats (muss für den Dienst-Benutzer schreibbar sein,
+# die systemd-Unit legt /var/lib/talkerbot an)
+chats_file = /var/lib/talkerbot/chats.json
+# Auf /an, /aus, /status, /id, /hilfe antworten (für auto_chats nötig)
 commands = yes
 # Leer, HTML oder MarkdownV2 (dann müssen die Vorlagen entsprechend escapen)
 parse_mode =

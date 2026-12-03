@@ -8,6 +8,8 @@ Type=simple
 User=talkerbot
 Group=talkerbot
 WorkingDirectory=/opt/talkerbot
+# gelernte Chats liegen in /var/lib/talkerbot/chats.json
+StateDirectory=talkerbot
 # Token nicht in die Konfigurationsdatei, sondern hierher:
 #   /etc/talkerbot.env  (chmod 600, Inhalt: TALKERBOT_TOKEN=123456:ABC...)
 EnvironmentFile=-/etc/talkerbot.env

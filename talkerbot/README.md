@@ -49,11 +49,25 @@ Telegram-Limits werden eingehalten (ca. eine Nachricht pro Sekunde und Chat).
 Bei Rückstau fasst der Bot mehrere Zeilen an denselben Chat zu einer Nachricht
 zusammen, bei `429 Too Many Requests` wartet er die von Telegram genannte Zeit.
 
-Kommandos im Chat (abschaltbar mit `commands = no`):
+## Wohin gemeldet wird
+
+Zwei Wege, die sich kombinieren lassen:
+
+- **Automatisch** (`auto_chats = yes`, Standard): Der Bot merkt sich jede
+  Gruppe, in die er geholt wird, und jeden Chat, in dem jemand `/an` schreibt.
+  `/aus`, Rauswurf aus der Gruppe oder Blockieren entfernen den Chat wieder.
+  Die Liste liegt in `chats_file` (Standard `/var/lib/talkerbot/chats.json`)
+  und überlebt Neustarts. Es muss nichts eingetragen werden.
+- **Fest** (`chat_ids`): Komma-getrennte Chat-IDs in der Konfiguration. Diese
+  Chats lassen sich nicht per `/aus` abschalten.
+
+Kommandos im Chat (abschaltbar mit `commands = no`, dann geht nur `chat_ids`):
 
 | Kommando | Antwort |
 |---|---|
-| `/id` oder `/start` | Chat-ID (für `chat_ids`) |
+| `/an` oder `/start` | Ab jetzt hier melden |
+| `/aus` oder `/stop` | Hier nicht mehr melden |
+| `/id` | Chat-ID und ob hier gemeldet wird |
 | `/status` | Wer gerade spricht, seit wann, und die Zahl der verbundenen Clients |
 | `/hilfe` | Kommandoliste |
 
@@ -66,7 +80,7 @@ sudo cp talkerbot.py requirements.txt /opt/talkerbot/
 sudo python3 -m venv /opt/talkerbot/venv
 sudo /opt/talkerbot/venv/bin/pip install -r /opt/talkerbot/requirements.txt
 
-sudo cp talkerbot.conf.example /etc/talkerbot.conf      # chat_ids, Filter, Texte
+sudo cp talkerbot.conf.example /etc/talkerbot.conf      # Filter, Texte; chat_ids kann leer bleiben
 sudo sh -c 'umask 077; echo TALKERBOT_TOKEN=123456:ABC... > /etc/talkerbot.env'
 
 sudo cp talkerbot.service /etc/systemd/system/
@@ -78,11 +92,11 @@ journalctl -u talkerbot -f
 Den Token vom @BotFather bitte nur in `/etc/talkerbot.env` (Modus 600) ablegen,
 nicht in die Konfigurationsdatei und nicht ins Repository.
 
-Chat-ID herausfinden: Bot in die Gruppe holen (oder privat anschreiben) und
-`/id` senden. Gruppen haben negative IDs (`-100...`). In Gruppen muss der Bot
-die Nachrichten sehen dürfen (Privacy Mode beim BotFather aus, oder Bot als
-Admin), sonst kommen Kommandos nicht an. Das Melden funktioniert davon
-unabhängig.
+Danach den Bot einfach in die Gruppe holen: er begrüßt sich und meldet ab
+dann dort. Kommandos wie `/an` oder `/status` kommen in Gruppen auch bei
+eingeschaltetem Privacy Mode an, der Bot sieht nur keine normalen Nachrichten.
+Soll ein Chat fest verdrahtet sein, `/id` schreiben und die ID (Gruppen:
+`-100...`) in `chat_ids` eintragen.
 
 Zum Ausprobieren ohne systemd:
 
