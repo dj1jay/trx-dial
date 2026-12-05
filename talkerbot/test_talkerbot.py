@@ -379,14 +379,27 @@ class ChatListTest(unittest.TestCase):
             self.assertFalse(chats.add("1"))                          # fest, nicht lernen
             self.assertEqual(chats.all(), ["1", "-100555"])
             with open(path) as f:
-                self.assertEqual(json.load(f), {"-100555": "Testgruppe"})
+                self.assertEqual(json.load(f), {"chats": {"-100555": "Testgruppe"}, "muted": []})
             again = tb.ChatList("1", path)
             self.assertIn("-100555", again)
             self.assertTrue(again.remove("-100555"))
             self.assertFalse(again.remove("-100555"))
-            self.assertFalse(again.remove("1"))                      # feste bleiben
+            self.assertTrue(again.remove("1"))                       # fest: wird stumm
+            self.assertEqual(again.all(), [])
             with open(path) as f:
-                self.assertEqual(json.load(f), {})
+                self.assertEqual(json.load(f), {"chats": {}, "muted": ["1"]})
+            third = tb.ChatList("1", path)                           # stumm überlebt Neustart
+            self.assertEqual(third.all(), [])
+            self.assertTrue(third.add("1"))
+            self.assertEqual(third.all(), ["1"])
+
+    def test_old_format_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "chats.json")
+            with open(path, "w") as f:
+                json.dump({"-100555": "Alt"}, f)
+            chats = tb.ChatList("", path)
+            self.assertEqual(chats.all(), ["-100555"])
 
 
 class CommandsTest(unittest.TestCase):
@@ -418,9 +431,14 @@ class CommandsTest(unittest.TestCase):
         cmds.handle({"text": "/aus", "chat": {"id": -100777}})
         self.assertIn("nichts mehr", sender.jobs[-1].text)
         self.assertNotIn("-100777", bot.chat_ids)
+        cmds.handle({"text": "/aus", "chat": {"id": 42}})            # fester Chat: stumm
+        self.assertIn("nichts mehr", sender.jobs[-1].text)
+        self.assertNotIn("42", bot.chat_ids)
         cmds.handle({"text": "/aus", "chat": {"id": 42}})
-        self.assertIn("fest", sender.jobs[-1].text)
-        self.assertIn("42", bot.chat_ids)
+        self.assertIn("gar nicht aktiv", sender.jobs[-1].text)
+        cmds.handle({"text": "/an", "chat": {"id": 42}})
+        self.assertIn("Ab jetzt", sender.jobs[-1].text)
+        self.assertEqual(bot.chat_ids, ["-100123", "42"])
 
     def test_an_without_auto(self):
         bot, sender, _ = make_bot(telegram__auto_chats="no")
@@ -456,7 +474,10 @@ class UnreachableTest(unittest.TestCase):
         tg.send = send
         s._execute(tb.Job("send", "-100999", "x"))
         self.assertNotIn("-100999", bot.chat_ids)
-        s._execute(tb.Job("send", "42", "x"))                          # fest: bleibt
+        s._execute(tb.Job("send", "42", "x"))                          # fest: wird stumm, bleibt bekannt
+        self.assertNotIn("42", bot.chat_ids)
+        self.assertTrue(bot.chats.known("42"))
+        self.assertTrue(bot.chats.add("42"))                            # /an oder erneutes Hinzufügen
         self.assertIn("42", bot.chat_ids)
 
 

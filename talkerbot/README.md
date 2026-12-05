@@ -80,8 +80,9 @@ Zwei Wege, die sich kombinieren lassen:
   `/aus`, Rauswurf aus der Gruppe oder Blockieren entfernen den Chat wieder.
   Die Liste liegt in `chats_file` (Standard `/var/lib/talkerbot/chats.json`)
   und überlebt Neustarts. Es muss nichts eingetragen werden.
-- **Fest** (`chat_ids`): Komma-getrennte Chat-IDs in der Konfiguration. Diese
-  Chats lassen sich nicht per `/aus` abschalten.
+- **Fest** (`chat_ids`): Komma-getrennte Chat-IDs in der Konfiguration. Auch
+  die lassen sich mit `/aus` stummschalten und mit `/an` wieder einschalten;
+  der Zustand steht ebenfalls in `chats_file`.
 
 Kommandos im Chat (abschaltbar mit `commands = no`, dann geht nur `chat_ids`):
 

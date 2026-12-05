@@ -363,26 +363,35 @@ class Telegram:
 
 class ChatList:
     """Ziel-Chats: feste IDs aus der Konfiguration plus gelernte Chats
-    (Gruppen, in die der Bot geholt wurde, oder /an), in einer JSON-Datei."""
+    (Gruppen, in die der Bot geholt wurde, oder /an). Jeder Chat, auch ein
+    fester, lässt sich mit /aus stummschalten. Gelernte Chats und die
+    Stummliste liegen in einer JSON-Datei und überleben Neustarts."""
 
     def __init__(self, static: str, path: str = "", auto: bool = True):
         self.static = [c.strip() for c in (static or "").split(",") if c.strip()]
-        self.path = (path or "").strip() if auto else ""
+        self.path = (path or "").strip()
         self.auto = auto
         self.learned: Dict[str, str] = {}
+        self.muted: set = set()
         self._lock = threading.Lock()
         if self.path and os.path.exists(self.path):
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                self.learned = {str(k): str(v) for k, v in dict(data).items()}
-                log.info("%d gelernte Chats aus %s", len(self.learned), self.path)
+                if isinstance(data, dict) and "chats" in data:
+                    self.learned = {str(k): str(v) for k, v in dict(data.get("chats") or {}).items()}
+                    self.muted = {str(c) for c in (data.get("muted") or [])}
+                else:                                        # altes Format: nur {id: titel}
+                    self.learned = {str(k): str(v) for k, v in dict(data).items()}
+                log.info("%d gelernte Chats aus %s, %d stumm", len(self.learned), self.path, len(self.muted))
             except (OSError, ValueError) as e:
                 log.error("Chat-Liste %s nicht lesbar: %s", self.path, e)
 
     def all(self) -> List[str]:
+        """Aktive Chats in Reihenfolge: feste zuerst, ohne stummgeschaltete."""
         with self._lock:
-            return self.static + [c for c in self.learned if c not in self.static]
+            return [c for c in self.static + [c for c in self.learned if c not in self.static]
+                    if c not in self.muted]
 
     def __contains__(self, chat_id) -> bool:
         return str(chat_id) in self.all()
@@ -390,27 +399,41 @@ class ChatList:
     def is_static(self, chat_id) -> bool:
         return str(chat_id) in self.static
 
-    def add(self, chat_id, title: str = "") -> bool:
-        """True, wenn der Chat neu dazukam."""
-        chat_id = str(chat_id)
-        if not self.auto or chat_id in self.static:
-            return False
+    def known(self, chat_id) -> bool:
         with self._lock:
-            new = chat_id not in self.learned
-            self.learned[chat_id] = title or self.learned.get(chat_id, "")
+            return str(chat_id) in self.static or str(chat_id) in self.learned
+
+    def add(self, chat_id, title: str = "") -> bool:
+        """Chat aktivieren. True, wenn er dadurch neu aktiv wurde."""
+        chat_id = str(chat_id)
+        with self._lock:
+            was_active = (chat_id in self.static or chat_id in self.learned) and chat_id not in self.muted
+            if chat_id not in self.static:
+                if not self.auto:
+                    return False
+                self.learned[chat_id] = title or self.learned.get(chat_id, "")
+            unmuted = chat_id in self.muted
+            self.muted.discard(chat_id)
             self._save()
-        if new:
-            log.info("Neuer Chat: %s %s", chat_id, title)
-        return new
+        if not was_active:
+            log.info("Chat %s: %s %s", "wieder an" if unmuted else "neu", chat_id, title)
+        return not was_active
 
     def remove(self, chat_id) -> bool:
+        """Chat abschalten: gelernte vergessen, feste stummschalten. True, wenn er aktiv war."""
         chat_id = str(chat_id)
         with self._lock:
-            if chat_id not in self.learned:
+            if chat_id in self.muted:
                 return False
-            title = self.learned.pop(chat_id)
+            if chat_id in self.static:
+                self.muted.add(chat_id)
+                title = "(fest, stumm)"
+            elif chat_id in self.learned:
+                title = self.learned.pop(chat_id)
+            else:
+                return False
             self._save()
-        log.info("Chat entfernt: %s %s", chat_id, title)
+        log.info("Chat aus: %s %s", chat_id, title)
         return True
 
     def _save(self) -> None:
@@ -420,7 +443,7 @@ class ChatList:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.learned, f, ensure_ascii=False, indent=1)
+                json.dump({"chats": self.learned, "muted": sorted(self.muted)}, f, ensure_ascii=False, indent=1)
             os.replace(tmp, self.path)
         except OSError as e:
             log.error("Chat-Liste %s nicht schreibbar: %s", self.path, e)
@@ -737,6 +760,12 @@ class Commands(threading.Thread):
         self._stop.set()
 
     def run(self) -> None:
+        try:
+            me = self.tg.call("getMe") or {}
+            log.info("Telegram-Kommandos aktiv als @%s (Gruppen-Privacy: %s)", me.get("username", "?"),
+                     "aus" if me.get("can_read_all_group_messages") else "an, Kommandos kommen trotzdem an")
+        except TelegramError as e:
+            log.error("getMe fehlgeschlagen, Token falsch? %s", e)
         while not self._stop.is_set():
             try:
                 for upd in self.tg.get_updates(self.offset, timeout=30):
@@ -747,7 +776,8 @@ class Commands(threading.Thread):
                         self.handle(upd.get("message") or {})
             except TelegramError as e:
                 if e.code == 409:
-                    log.error("getUpdates: ein anderer Prozess nutzt diesen Bot-Token (%s)", e)
+                    log.error("getUpdates: ein anderer Prozess (zweite Instanz, alter Bot, Webhook) "
+                              "nutzt diesen Bot-Token, Kommandos kommen hier nicht an (%s)", e)
                     time.sleep(30)
                 else:
                     log.warning("getUpdates: %s", e)
@@ -767,6 +797,7 @@ class Commands(threading.Thread):
         status = str((upd.get("new_chat_member") or {}).get("status", ""))
         if not chat_id:
             return
+        log.info("Mitgliedschaft in Chat %s %s: %s", chat_id, self.chat_title(chat), status)
         if status in ("member", "administrator", "restricted"):
             if self.bot.chats.add(chat_id, self.chat_title(chat)):
                 self.sender.put(Job("send", chat_id,
@@ -782,6 +813,10 @@ class Commands(threading.Thread):
         if not text.startswith("/") or not chat_id:
             return
         cmd = text.split()[0].split("@")[0].lower()
+        sender = msg.get("from") or {}
+        log.info("Kommando %s von %s in Chat %s %s", cmd,
+                 sender.get("username") or sender.get("first_name") or sender.get("id", "?"),
+                 chat_id, self.chat_title(chat))
         chats = self.bot.chats
         if cmd in ("/start", "/an", "/on"):
             if chat_id in chats:
@@ -792,9 +827,7 @@ class Commands(threading.Thread):
                 reply = (f"Chat-ID: {chat_id}\n"
                          "Trage diese Chat-ID unter [telegram] chat_ids ein, damit ich hier melde.")
         elif cmd in ("/aus", "/stop", "/off"):
-            if chats.is_static(chat_id):
-                reply = "Dieser Chat ist fest in der Konfiguration eingetragen, das kann ich nicht abschalten."
-            elif chats.remove(chat_id):
+            if chats.remove(chat_id):
                 reply = "Ok, hier melde ich nichts mehr. /an schaltet es wieder ein."
             else:
                 reply = "Hier war ich gar nicht aktiv."
