@@ -1,0 +1,63 @@
+# joinbot – Beitrittsanfragen für Telegram-Gruppen prüfen
+# Kopieren nach /etc/joinbot.conf und anpassen. Alles Weggelassene behält den
+# hier gezeigten Standardwert.
+
+[telegram]
+# Token vom @BotFather. Besser NICHT hier eintragen, sondern als
+# Umgebungsvariable JOINBOT_TOKEN (siehe joinbot.service).
+token =
+# Numerische ID der Admin-Gruppe, in der die Anfragen mit den Knöpfen
+# "Freischalten" / "Ablehnen" landen. Bot in die Gruppe holen, /id schreiben.
+# Jeder in dieser Gruppe darf entscheiden. Je Gruppe überschreibbar (siehe unten).
+admin_chat =
+# Offene Anfragen und die Historie der Entscheidungen
+state_file = /var/lib/joinbot/state.json
+
+[dialog]
+# Wer die Fragen nach N Stunden nicht beantwortet hat, wird abgelehnt
+# (er kann jederzeit neu anfragen).
+timeout_hours = 24
+# "kein" als Antwort auf die Rufzeichen-Frage zulassen (SWLs, Prüflinge).
+# Die Anfrage geht dann mit Warnhinweis an die Admins.
+allow_no_call = yes
+# Mindestlänge der Antwort auf "Erzähl uns etwas über dich"
+about_min_chars = 10
+
+[check]
+# Eure eigene Rufzeichenliste: Datei oder URL, beliebiges Textformat (eine
+# Zeile je Eintrag, CSV ...). Der Bot sucht darin nach Rufzeichen und zeigt den
+# Admins die Zeile, in der das Rufzeichen steht. Leer = aus.
+list =
+# BNetzA-Rufzeichenliste als Textdatei (siehe update-bnetza.sh). Leer = aus.
+bnetza = /var/lib/joinbot/bnetza.txt
+# RadioID-Einzelabfrage, {call} wird ersetzt. Leer = aus.
+radioid = https://radioid.net/api/dmr/user/?callsign={call}
+# Listen von URLs alle N Sekunden neu laden (Dateien: sobald sie sich ändern)
+refresh = 86400
+# Hier liegt die letzte gute Kopie der URL-Listen (leer = kein Cache)
+cache_dir = /var/lib/joinbot
+
+# Je Gruppe ein Abschnitt. Jede Gruppe wird für sich gewertet: Wer in einer
+# Gruppe freigeschaltet ist, wird für die nächste trotzdem neu befragt und
+# neu entschieden.
+#
+#   chat          @name oder numerische ID der Gruppe
+#   name          Anzeigename in den Texten
+#   admin_chat    eigene Admin-Gruppe für diese Gruppe (sonst die von oben)
+#   list          zusätzliche Rufzeichenliste nur für diese Gruppe
+#   auto_approve  yes = ohne Admin freischalten, wenn das Rufzeichen in der
+#                 eigenen Liste steht und es keine Warnung gibt. Standard: no,
+#                 es entscheidet immer ein Admin.
+#   welcome       Text, der nach der Freischaltung angehängt wird
+
+[group:fm-funknetz]
+chat = @fm_fune_dl
+name = FM-Funknetz
+
+[group:jaytrx]
+chat = @JaYTrXApp
+name = JaYTrX
+
+[group:svxcube]
+chat = @svxcube
+name = SvxCube

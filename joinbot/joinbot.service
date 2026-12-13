@@ -1,0 +1,23 @@
+[Unit]
+Description=Telegram-Beitrittsanfragen pruefen (joinbot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=joinbot
+Group=joinbot
+WorkingDirectory=/opt/joinbot
+# Zustand und Listen liegen in /var/lib/joinbot
+StateDirectory=joinbot
+# Token nicht in die Konfigurationsdatei, sondern hierher:
+#   /etc/joinbot.env  (chmod 600, Inhalt: JOINBOT_TOKEN=123456:ABC...)
+EnvironmentFile=-/etc/joinbot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/joinbot/joinbot.py /etc/joinbot.conf
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
